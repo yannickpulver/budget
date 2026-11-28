@@ -136,7 +136,7 @@ export function PayeeInput({
         <ul
           id={listId}
           role="listbox"
-          className="absolute top-full right-0 left-0 z-50 mt-1 max-h-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-sm text-popover-foreground shadow-md"
+          className="absolute top-full left-0 z-50 mt-1 w-max min-w-full max-w-80 max-h-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-sm text-popover-foreground shadow-md"
         >
           {items.map((item, i) => (
             <li
