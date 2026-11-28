@@ -26,6 +26,20 @@ export interface CategorySnapshot {
   assigned: number;
   activity: number;
   available: number;
+  /** Set when the category mirrors an account this month — see `computeLinkedCategory`. */
+  linked?: LinkedCategoryState;
+}
+
+export interface LinkedCategoryState {
+  accountId: number;
+  /** Assigned but not yet transferred into the account ("kommt noch"). Never negative. */
+  pending: number;
+}
+
+export interface LinkedCategoryInput {
+  accountId: number;
+  /** See `computeLinkedCategory`. */
+  offset: number;
 }
 
 export interface MonthSnapshot {
@@ -33,6 +47,8 @@ export interface MonthSnapshot {
   readyToAssign: number;
   /** Carry this forward as `cumulativeOnBudgetFundsThroughPrevMonth` for the next month. */
   cumulativeOnBudgetFunds: number;
+  /** Every account's balance at the end of this month. Carry forward as `prevAccountBalances`. */
+  accountBalances: Map<number, number>;
 }
 
 export type TargetType = "monthly" | "balance";
@@ -54,6 +70,54 @@ export function computeAvailable(
   activity: number
 ): number {
   return Math.max(0, prevAvailable) + assigned + activity;
+}
+
+/**
+ * A category linked to an account mirrors that account's balance, plus money
+ * assigned but not yet transferred in:
+ *
+ *   pending   = max(0, prevPending + assigned − inflows into the account this month)
+ *   available = account balance at month end + pending
+ *
+ * Assigning says "this money is coming": it raises available (and lowers
+ * Ready to Assign) before the transfer lands. The transfer then turns pending
+ * into balance, so available stays put. Inflows beyond pending raise
+ * available directly, earmarking that money out of Ready to Assign.
+ */
+export function computeLinkedCategory(params: {
+  prevPending: number;
+  assigned: number;
+  accountInflows: number;
+  accountBalance: number;
+  /** Assigned minus inflows already booked in the link month when the link was set (0 in later months). */
+  offset?: number;
+}): { available: number; pending: number } {
+  const pending = Math.max(
+    0,
+    params.prevPending + params.assigned - params.accountInflows - (params.offset ?? 0)
+  );
+  return { available: params.accountBalance + pending, pending };
+}
+
+/** Sum of positive amounts per account this month — what settles a linked category's pending. */
+export function computeAccountInflows(transactions: TxnInput[]): Map<number, number> {
+  const inflows = new Map<number, number>();
+  for (const txn of transactions) {
+    if (txn.amount > 0) inflows.set(txn.accountId, (inflows.get(txn.accountId) ?? 0) + txn.amount);
+  }
+  return inflows;
+}
+
+/** Account balances at the end of this month, from last month's balances plus this month's transactions. */
+export function computeAccountBalances(
+  prevBalances: Map<number, number>,
+  transactions: TxnInput[]
+): Map<number, number> {
+  const balances = new Map(prevBalances);
+  for (const txn of transactions) {
+    balances.set(txn.accountId, (balances.get(txn.accountId) ?? 0) + txn.amount);
+  }
+  return balances;
 }
 
 /**
@@ -240,6 +304,12 @@ export function computeMonthSnapshot(params: {
    * September cannot be spent in July. Defaults to 0.
    */
   assignedInFutureMonths?: number;
+  /** Categories that mirror an account this month. */
+  linkedCategories?: Map<number, LinkedCategoryInput>;
+  /** Last month's pending per linked category. Missing = 0 (e.g. the first linked month). */
+  prevPending?: Map<number, number>;
+  /** Every account's balance at the end of last month. Missing = 0. */
+  prevAccountBalances?: Map<number, number>;
 }): MonthSnapshot {
   const {
     categoryIds,
@@ -250,9 +320,14 @@ export function computeMonthSnapshot(params: {
     accounts,
     readyToAssignAdjustment = 0,
     assignedInFutureMonths = 0,
+    linkedCategories = new Map<number, LinkedCategoryInput>(),
+    prevPending = new Map<number, number>(),
+    prevAccountBalances = new Map<number, number>(),
   } = params;
 
   const activity = computeCategoryActivity(monthTransactions, accounts);
+  const accountBalances = computeAccountBalances(prevAccountBalances, monthTransactions);
+  const accountInflows = linkedCategories.size > 0 ? computeAccountInflows(monthTransactions) : new Map<number, number>();
   const categories = new Map<number, CategorySnapshot>();
   let totalAvailable = 0;
 
@@ -260,6 +335,20 @@ export function computeMonthSnapshot(params: {
     const prev = prevAvailable.get(categoryId) ?? 0;
     const assigned = assignedByCategory.get(categoryId) ?? 0;
     const act = activity.get(categoryId) ?? 0;
+    const link = linkedCategories.get(categoryId);
+    if (link != null) {
+      const { accountId } = link;
+      const { available, pending } = computeLinkedCategory({
+        prevPending: prevPending.get(categoryId) ?? 0,
+        assigned,
+        accountInflows: accountInflows.get(accountId) ?? 0,
+        accountBalance: accountBalances.get(accountId) ?? 0,
+        offset: link.offset,
+      });
+      categories.set(categoryId, { assigned, activity: act, available, linked: { accountId, pending } });
+      totalAvailable += available;
+      continue;
+    }
     const available = computeAvailable(prev, assigned, act);
     categories.set(categoryId, { assigned, activity: act, available });
     totalAvailable += available;
@@ -276,6 +365,7 @@ export function computeMonthSnapshot(params: {
       Math.max(0, assignedInFutureMonths) +
       readyToAssignAdjustment,
     cumulativeOnBudgetFunds,
+    accountBalances,
   };
 }
 

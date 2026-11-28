@@ -16,6 +16,7 @@ import {
   listAccounts,
   loadBudgetData,
   reorderAccounts,
+  setCategoryLinkedAccount,
   SnapshotStore,
   type CategoryView,
   type GroupView,
@@ -63,7 +64,10 @@ CREATE TABLE categories (
   hidden_from TEXT,
   monthly_target INTEGER,
   target_type TEXT NOT NULL DEFAULT 'monthly',
-  target_date TEXT
+  target_date TEXT,
+  linked_account_id INTEGER REFERENCES accounts(id),
+  linked_from TEXT,
+  linked_offset INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -373,6 +377,7 @@ describe("budget filter chips", () => {
       goalFunded: false,
       activityTransactions: [],
       avgSpend: null,
+      linked: null,
       ...overrides,
     };
   }
@@ -551,5 +556,56 @@ describe("getCategoryStats", () => {
     const stats = getCategoryStats(SAVING, "2025-02", makeDb(), now);
 
     expect(stats.totalOutflow).toBe(30000);
+  });
+});
+
+describe("linked categories", () => {
+  const loader = () => loadBudgetData(makeDb());
+
+  beforeEach(() => {
+    sqlite.exec(`
+      INSERT INTO accounts (id, name, type) VALUES (2, 'Savings', 'savings'), (3, 'Broker', 'tracking');
+      INSERT INTO transactions (account_id, date, category_id, amount, transfer_account_id) VALUES
+        (1, '2025-01-20', NULL, -30000, 2),
+        (2, '2025-01-20', NULL, 30000, 1);
+      INSERT INTO assignments (month, category_id, amount) VALUES ('2025-01', ${SAVING}, 10000);
+    `);
+  });
+
+  it("mirrors the account only from linkedFrom on, keeping earlier months as they were", () => {
+    expect(setCategoryLinkedAccount(makeDb(), SAVING, 2, "2025-02")).toEqual({ ok: true });
+    const store = new SnapshotStore(loader);
+
+    const jan = store.getSnapshot("2025-01").categories.get(SAVING);
+    expect(jan).toMatchObject({ available: 10000 });
+    expect(jan?.linked).toBeUndefined();
+
+    const feb = store.getSnapshot("2025-02");
+    expect(feb.categories.get(SAVING)).toMatchObject({ available: 30000, linked: { accountId: 2, pending: 0 } });
+    // The 200.00 the link pulled in beyond January's 100.00 left Ready to Assign.
+    expect(feb.readyToAssign).toBe(new SnapshotStore(loader).getSnapshot("2025-01").readyToAssign - 20000);
+  });
+
+  it("counts only assignments made after linking as pending in the link month", () => {
+    // January already has a 300.00 transfer in and a 100.00 assignment before linking.
+    expect(setCategoryLinkedAccount(makeDb(), SAVING, 2, "2025-01")).toEqual({ ok: true });
+    expect(new SnapshotStore(loader).getSnapshot("2025-01").categories.get(SAVING)).toMatchObject({
+      available: 30000,
+      linked: { pending: 0 },
+    });
+
+    sqlite.prepare("UPDATE assignments SET amount = amount + 5000 WHERE month = '2025-01' AND category_id = ?").run(SAVING);
+    expect(new SnapshotStore(loader).getSnapshot("2025-01").categories.get(SAVING)).toMatchObject({
+      available: 35000,
+      linked: { pending: 5000 },
+    });
+  });
+
+  it("rejects credit and tracking accounts and clears the link with null", () => {
+    expect(setCategoryLinkedAccount(makeDb(), SAVING, 3, "2025-02")).toMatchObject({ ok: false });
+    expect(setCategoryLinkedAccount(makeDb(), SAVING, 2, "2025-02")).toEqual({ ok: true });
+    expect(setCategoryLinkedAccount(makeDb(), SAVING, null)).toEqual({ ok: true });
+    const row = sqlite.prepare("SELECT linked_account_id, linked_from FROM categories WHERE id = ?").get(SAVING);
+    expect(row).toEqual({ linked_account_id: null, linked_from: null });
   });
 });

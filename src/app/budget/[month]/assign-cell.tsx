@@ -28,7 +28,10 @@ export function AssignCell({
     const parsed = value.trim() === "" ? 0 : evaluateMoneyExpression(value);
     const next = parsed == null ? assigned : parsed;
     if (next === assigned) return;
-    startTransition(() => setAssigned(month, categoryId, next));
+    startTransition(async () => {
+      const result = await setAssigned(month, categoryId, next);
+      if (!result.ok) window.alert(result.error);
+    });
   }
 
   if (editing) {

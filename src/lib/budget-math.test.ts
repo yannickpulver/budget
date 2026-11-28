@@ -598,3 +598,91 @@ describe("monthFromPathname", () => {
     expect(monthFromPathname("/budget/")).toBeNull();
   });
 });
+
+describe("linked categories (available mirrors an account)", () => {
+  const BUSINESS = 103;
+  const CATEGORY_IDS = [GROCERIES, BUSINESS];
+  const linkedCategories = new Map([[BUSINESS, { accountId: SAVINGS, offset: 0 }]]);
+
+  function transfer(from: number, to: number, amount: number): TxnInput[] {
+    return [
+      { accountId: from, categoryId: null, amount: -amount, transferAccountId: to },
+      { accountId: to, categoryId: null, amount, transferAccountId: from },
+    ];
+  }
+
+  function month(
+    prev: MonthSnapshot | null,
+    transactions: TxnInput[],
+    assigned: Record<number, number> = {}
+  ): MonthSnapshot {
+    const prevPending = new Map<number, number>();
+    for (const [id, cell] of prev?.categories ?? []) {
+      if (cell.linked) prevPending.set(id, cell.linked.pending);
+    }
+    return computeMonthSnapshot({
+      categoryIds: CATEGORY_IDS,
+      prevAvailable: new Map(Array.from(prev?.categories ?? [], ([id, s]) => [id, s.available])),
+      assignedByCategory: new Map(Object.entries(assigned).map(([id, a]) => [Number(id), a])),
+      monthTransactions: transactions,
+      cumulativeOnBudgetFundsThroughPrevMonth: prev?.cumulativeOnBudgetFunds ?? 0,
+      accounts: accountsMap(),
+      linkedCategories,
+      prevPending,
+      prevAccountBalances: prev?.accountBalances ?? new Map(),
+    });
+  }
+
+  const income = { accountId: CHECKING, categoryId: null, amount: 500000 };
+
+  it("follows the account balance: a transfer in earmarks money out of Ready to Assign", () => {
+    const jan = month(null, [income, ...transfer(CHECKING, SAVINGS, 200000)]);
+    expect(jan.categories.get(BUSINESS)?.available).toBe(200000);
+    expect(jan.readyToAssign).toBe(300000);
+  });
+
+  it("assigning marks money as pending until the transfer lands", () => {
+    const jan = month(null, [income, ...transfer(CHECKING, SAVINGS, 200000)]);
+    const feb = month(jan, [], { [BUSINESS]: 20000 });
+    expect(feb.categories.get(BUSINESS)).toMatchObject({ available: 220000, linked: { pending: 20000 } });
+    expect(feb.readyToAssign).toBe(280000);
+
+    // The transfer settles the pending amount: available and RTA stay put.
+    const mar = month(feb, transfer(CHECKING, SAVINGS, 20000));
+    expect(mar.categories.get(BUSINESS)).toMatchObject({ available: 220000, linked: { pending: 0 } });
+    expect(mar.readyToAssign).toBe(280000);
+
+    // A transfer beyond pending earmarks the extra; spending lowers available without touching RTA.
+    const apr = month(mar, [
+      ...transfer(CHECKING, SAVINGS, 10000),
+      { accountId: SAVINGS, categoryId: BUSINESS, amount: -8000 },
+    ]);
+    expect(apr.categories.get(BUSINESS)?.available).toBe(222000);
+    expect(apr.readyToAssign).toBe(270000);
+  });
+
+  it("spending from the account in another category lowers both, net zero to Ready to Assign", () => {
+    const jan = month(null, [income, ...transfer(CHECKING, SAVINGS, 5000)], { [GROCERIES]: 10000 });
+    const rtaBefore = jan.readyToAssign;
+    const feb = month(jan, [
+      ...transfer(CHECKING, SAVINGS, 5000),
+      { accountId: SAVINGS, categoryId: GROCERIES, amount: -3500 },
+    ]);
+    expect(feb.categories.get(BUSINESS)?.available).toBe(6500);
+    expect(feb.categories.get(GROCERIES)?.available).toBe(6500);
+    // +50 earmarked, 35 spent from it: Ready to Assign moves by the net 15.
+    expect(feb.readyToAssign).toBe(rtaBefore - 1500);
+  });
+
+  it("nets inflows against assignments within the same month", () => {
+    const jan = month(null, [income, ...transfer(CHECKING, SAVINGS, 5000)], { [BUSINESS]: 20000 });
+    expect(jan.categories.get(BUSINESS)).toMatchObject({ available: 20000, linked: { pending: 15000 } });
+  });
+
+  it("does not floor a negative account balance at zero across months", () => {
+    const jan = month(null, [income, { accountId: SAVINGS, categoryId: GROCERIES, amount: -3000 }]);
+    const feb = month(jan, []);
+    expect(jan.categories.get(BUSINESS)?.available).toBe(-3000);
+    expect(feb.categories.get(BUSINESS)?.available).toBe(-3000);
+  });
+});

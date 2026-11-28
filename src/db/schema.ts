@@ -1,4 +1,5 @@
 import {
+  type AnySQLiteColumn,
   integer,
   primaryKey,
   real,
@@ -72,6 +73,14 @@ export const categories = sqliteTable("categories", {
   // YYYY-MM. Balance goals only: the month to reach the target by, used to
   // suggest a monthly contribution. Null = no deadline (suggest the remainder).
   targetDate: text("target_date"),
+  // The account this category mirrors: from `linkedFrom` (YYYY-MM) on, its
+  // available is the account's balance plus money assigned but not yet
+  // transferred in ("pending"). Null = a normal category.
+  linkedAccountId: integer("linked_account_id").references((): AnySQLiteColumn => accounts.id),
+  linkedFrom: text("linked_from"),
+  // Assigned minus account inflows in `linkedFrom` at the moment of linking.
+  // Subtracted from that month's pending, so only changes after linking count.
+  linkedOffset: integer("linked_offset").notNull().default(0),
 });
 
 export const transactions = sqliteTable("transactions", {

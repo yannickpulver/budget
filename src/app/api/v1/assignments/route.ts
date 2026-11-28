@@ -43,6 +43,7 @@ export async function POST(req: Request): Promise<Response> {
   const found = db.select({ id: schema.categories.id }).from(schema.categories).where(inArray(schema.categories.id, ids)).all();
   if (found.length !== ids.length) return json({ error: "Unknown category." }, 400);
 
-  await moveMoney(input.month, input.fromCategoryId, input.categoryId, input.amount);
+  const result = await moveMoney(input.month, input.fromCategoryId, input.categoryId, input.amount);
+  if (!result.ok) return json({ error: result.error }, 400);
   return json({ ok: true });
 }

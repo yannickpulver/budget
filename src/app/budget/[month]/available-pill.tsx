@@ -21,7 +21,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { GroupView } from "@/lib/queries";
+import type { CategoryView, GroupView } from "@/lib/queries";
 import { moveMoney } from "../actions";
 
 const RTA = "rta";
@@ -30,6 +30,11 @@ function availableClass(value: number): string {
   if (value > 0) return "bg-emerald-100 text-emerald-700";
   if (value < 0) return "bg-red-100 text-red-700";
   return "bg-muted text-muted-foreground";
+}
+
+/** What a category can give away: a linked category only its pending, the rest is on the account. */
+function movableAmount(category: Pick<CategoryView, "available" | "linked">): number {
+  return category.linked ? Math.min(category.available, category.linked.pending) : category.available;
 }
 
 /**
@@ -54,7 +59,10 @@ export function AvailablePill({
   const [target, setTarget] = useState<string>(RTA);
   const [pending, startTransition] = useTransition();
   const inputRef = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState<string | null>(null);
   const isPositive = available > 0;
+  const linked = groups.flatMap((g) => g.categories).find((c) => c.id === categoryId)?.linked ?? null;
+  const movable = movableAmount({ available, linked });
 
   const optionGroups = useMemo(
     () =>
@@ -63,7 +71,7 @@ export function AvailablePill({
           id: group.id,
           name: group.name,
           categories: group.categories.filter(
-            (c) => c.id !== categoryId && (isPositive || c.available > 0)
+            (c) => c.id !== categoryId && (isPositive || movableAmount(c) > 0)
           ),
         }))
         .filter((group) => group.categories.length > 0),
@@ -76,7 +84,7 @@ export function AvailablePill({
       ...optionGroups.flatMap((group) =>
         group.categories.map((c) => ({
           value: String(c.id),
-          label: isPositive ? c.name : `${c.name} · ${formatMoney(c.available)}`,
+          label: isPositive ? c.name : `${c.name} · ${formatMoney(movableAmount(c))}`,
         }))
       ),
     ],
@@ -90,8 +98,9 @@ export function AvailablePill({
 
   function onOpenChange(next: boolean) {
     if (next) {
-      setAmount(formatMoney(Math.abs(available)));
+      setAmount(formatMoney(Math.abs(isPositive ? movable : available)));
       setTarget(RTA);
+      setError(null);
     }
     setOpen(next);
   }
@@ -100,14 +109,15 @@ export function AvailablePill({
     const parsed = evaluateMoneyExpression(amount);
     if (parsed == null || parsed <= 0) return;
     const otherId = target === RTA ? null : Number(target);
-    setOpen(false);
     const [fromId, toId] = isPositive ? [categoryId, otherId] : [otherId, categoryId];
-    startTransition(() => {
-      void moveMoney(month, fromId, toId, parsed);
+    startTransition(async () => {
+      const result = await moveMoney(month, fromId, toId, parsed);
+      if (result.ok) setOpen(false);
+      else setError(result.error);
     });
   }
 
-  if (available === 0) {
+  if (available === 0 || (isPositive && movable === 0)) {
     return <span className={pillClass}>{formatMoney(available)}</span>;
   }
 
@@ -152,13 +162,14 @@ export function AvailablePill({
                 <SelectLabel>{group.name}</SelectLabel>
                 {group.categories.map((c) => (
                   <SelectItem key={c.id} value={String(c.id)}>
-                    {isPositive ? c.name : `${c.name} · ${formatMoney(c.available)}`}
+                    {isPositive ? c.name : `${c.name} · ${formatMoney(movableAmount(c))}`}
                   </SelectItem>
                 ))}
               </SelectGroup>
             ))}
           </SelectContent>
         </Select>
+        {error && <p className="text-xs text-destructive">{error}</p>}
         <Button size="sm" onClick={confirm} disabled={pending} className="self-end">
           {isPositive ? "Move" : "Cover"}
         </Button>
