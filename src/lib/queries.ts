@@ -26,6 +26,7 @@ import {
   type ActivityEntry,
   type ActivityTxnInput,
   type GoalStatus,
+  type LinkedCategoryInput,
   type MonthSnapshot,
   type TargetType,
 } from "./budget-math";
@@ -56,6 +57,10 @@ export interface CategoryMeta {
   monthlyTarget: number | null;
   targetType: TargetType;
   targetDate: string | null;
+  /** Account this category mirrors from `linkedFrom` (YYYY-MM) on; null = a normal category. */
+  linkedAccountId: number | null;
+  linkedFrom: string | null;
+  linkedOffset: number;
 }
 
 export interface GroupMeta {
@@ -145,6 +150,9 @@ export function loadBudgetData(dbi: DB): BudgetData {
       monthlyTarget: schema.categories.monthlyTarget,
       targetType: schema.categories.targetType,
       targetDate: schema.categories.targetDate,
+      linkedAccountId: schema.categories.linkedAccountId,
+      linkedFrom: schema.categories.linkedFrom,
+      linkedOffset: schema.categories.linkedOffset,
     })
     .from(schema.categories)
     .all();
@@ -244,14 +252,42 @@ export function parseGoalsStartMonth(month: string | undefined): string | null {
 interface Cursor {
   month: string | null;
   prevAvailable: Map<number, number>;
+  prevPending: Map<number, number>;
+  accountBalances: Map<number, number>;
   cumulativeFunds: number;
 }
+
+const EMPTY_CURSOR: Cursor = {
+  month: null,
+  prevAvailable: new Map(),
+  prevPending: new Map(),
+  accountBalances: new Map(),
+  cumulativeFunds: 0,
+};
 
 const ZERO_SNAPSHOT: MonthSnapshot = {
   categories: new Map(),
   readyToAssign: 0,
   cumulativeOnBudgetFunds: 0,
+  accountBalances: new Map(),
 };
+
+/** Categories that mirror an account in `month`. The link offset only applies in the link month. */
+export function linkedCategoriesForMonth(
+  categories: CategoryMeta[],
+  month: string
+): Map<number, LinkedCategoryInput> {
+  const linked = new Map<number, LinkedCategoryInput>();
+  for (const category of categories) {
+    if (category.linkedAccountId != null && category.linkedFrom != null && month >= category.linkedFrom) {
+      linked.set(category.id, {
+        accountId: category.linkedAccountId,
+        offset: month === category.linkedFrom ? category.linkedOffset : 0,
+      });
+    }
+  }
+  return linked;
+}
 
 /**
  * Net assigned across every month strictly after `month` — YNAB's "Assigned in
@@ -287,11 +323,7 @@ export class SnapshotStore {
   private data: BudgetData | null = null;
   private dataVersion: number | null = null;
   private snapshots = new Map<string, MonthSnapshot>();
-  private cursor: Cursor = {
-    month: null,
-    prevAvailable: new Map(),
-    cumulativeFunds: 0,
-  };
+  private cursor: Cursor = EMPTY_CURSOR;
 
   constructor(
     private loader: () => BudgetData,
@@ -313,7 +345,7 @@ export class SnapshotStore {
     this.data = null;
     this.dataVersion = null;
     this.snapshots = new Map();
-    this.cursor = { month: null, prevAvailable: new Map(), cumulativeFunds: 0 };
+    this.cursor = EMPTY_CURSOR;
   }
 
   getSnapshot(month: string): MonthSnapshot {
@@ -338,13 +370,22 @@ export class SnapshotStore {
         accounts: data.accounts,
         readyToAssignAdjustment,
         assignedInFutureMonths: assignedAfterMonth(data.assignedTotalByMonth, m),
+        linkedCategories: linkedCategoriesForMonth(data.categories, m),
+        prevPending: this.cursor.prevPending,
+        prevAccountBalances: this.cursor.accountBalances,
       });
       this.snapshots.set(m, snapshot);
+      const prevPending = new Map<number, number>();
+      for (const [id, s] of snapshot.categories) {
+        if (s.linked) prevPending.set(id, s.linked.pending);
+      }
       this.cursor = {
         month: m,
         prevAvailable: new Map(
           Array.from(snapshot.categories, ([id, s]) => [id, s.available])
         ),
+        prevPending,
+        accountBalances: snapshot.accountBalances,
         cumulativeFunds: snapshot.cumulativeOnBudgetFunds,
       };
       if (m === month) break;
@@ -392,6 +433,8 @@ export interface CategoryView {
    * of 0, or a credit-card payment category (its activity is derived).
    */
   avgSpend: number | null;
+  /** Set when the category mirrors an account this month: its available follows the account balance. */
+  linked: { accountId: number; accountName: string; pending: number } | null;
 }
 
 export interface GroupView {
@@ -566,6 +609,13 @@ export function getBudgetView(month: string): BudgetView {
             goalFunded,
             activityTransactions,
             avgSpend: computeAvgSpend(category.id),
+            linked: cell.linked
+              ? {
+                  accountId: cell.linked.accountId,
+                  accountName: data.accountNames.get(cell.linked.accountId) ?? "account",
+                  pending: cell.linked.pending,
+                }
+              : null,
           };
         });
       return { id: group.id, name: group.name, categories: cats };
@@ -1110,6 +1160,8 @@ export interface CategoryAdmin {
   monthlyTarget: number | null;
   /** Used by a transaction, an assignment, or as a credit account's payment category — delete is blocked, hide only. */
   referenced: boolean;
+  /** Account whose balance this category mirrors; null = a normal category. */
+  linkedAccountId: number | null;
 }
 
 export interface CategoryGroupAdmin {
@@ -1156,6 +1208,7 @@ export function listCategoryGroupsAdmin(dbi: DB = db): CategoryGroupAdmin[] {
       hiddenFrom: c.hiddenFrom,
       monthlyTarget: c.monthlyTarget,
       referenced: referencedIds.has(c.id),
+      linkedAccountId: c.linkedAccountId,
     });
     byGroup.set(c.groupId, list);
   }
@@ -1254,6 +1307,85 @@ function isCategoryReferenced(dbi: DB, id: number): boolean {
     .limit(1)
     .all();
   return linked.length > 0;
+}
+
+/**
+ * Link a category to an account (or unlink with `null`). From `month` on the
+ * category's available is the account's balance plus pending — see
+ * `computeLinkedCategory`. Earlier months stay as they were.
+ */
+export function setCategoryLinkedAccount(
+  dbi: DB,
+  categoryId: number,
+  accountId: number | null,
+  month: string = currentMonth()
+): SettingsResult {
+  if (accountId != null) {
+    const account = dbi
+      .select({ type: schema.accounts.type })
+      .from(schema.accounts)
+      .where(eq(schema.accounts.id, accountId))
+      .get();
+    if (!account) return { ok: false, error: "Unknown account." };
+    if (!isLinkableAccountType(account.type)) {
+      return { ok: false, error: "Only budget accounts (not credit or tracking) can be linked." };
+    }
+  }
+  dbi
+    .update(schema.categories)
+    .set({
+      linkedAccountId: accountId,
+      linkedFrom: accountId == null ? null : month,
+      linkedOffset: accountId == null ? 0 : linkStartOffset(dbi, categoryId, accountId, month),
+    })
+    .where(eq(schema.categories.id, categoryId))
+    .run();
+  return { ok: true };
+}
+
+/**
+ * What's already booked in the link month when linking: the category's
+ * assignment minus the account's inflows. Without it, an earlier transfer in
+ * (or a negative assignment) would swallow the first "coming" assignments.
+ */
+function linkStartOffset(dbi: DB, categoryId: number, accountId: number, month: string): number {
+  const assigned =
+    dbi
+      .select({ amount: schema.assignments.amount })
+      .from(schema.assignments)
+      .where(and(eq(schema.assignments.month, month), eq(schema.assignments.categoryId, categoryId)))
+      .get()?.amount ?? 0;
+  const inflows =
+    dbi
+      .select({ total: sql<number | null>`sum(${schema.transactions.amount})` })
+      .from(schema.transactions)
+      .where(
+        and(
+          eq(schema.transactions.accountId, accountId),
+          gt(schema.transactions.amount, 0),
+          sql`substr(${schema.transactions.date}, 1, 7) = ${month}`
+        )
+      )
+      .get()?.total ?? 0;
+  return assigned - inflows;
+}
+
+/** Credit balances already feed a payment category and tracking accounts are off-budget. */
+export function isLinkableAccountType(type: AccountType): boolean {
+  return type !== "credit" && type !== "tracking";
+}
+
+/**
+ * A linked category can only give back money that hasn't reached its account
+ * yet (pending). Returns an error message when moving `delta` (negative =
+ * taking money out) would go below the account balance, else null.
+ */
+export function linkedAssignmentError(month: string, categoryId: number, delta: number): string | null {
+  if (delta >= 0) return null;
+  const linked = store.getSnapshot(month).categories.get(categoryId)?.linked;
+  if (!linked || -delta <= linked.pending) return null;
+  const accountName = store.getData().accountNames.get(linked.accountId) ?? "the account";
+  return `Only ${formatMoney(linked.pending)} can be moved. The rest is on ${accountName}.`;
 }
 
 /** Categories can only be deleted while unreferenced (no transactions/assignments/payment link) — hide otherwise. */

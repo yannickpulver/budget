@@ -39,9 +39,23 @@ import {
   reorderCategoryGroupsAction,
   setCategoryGroupHiddenAction,
   setCategoryHiddenAction,
+  setCategoryLinkedAccountAction,
 } from "./actions";
 
-export function CategoriesEditor({ groups: initialGroups }: { groups: CategoryGroupAdmin[] }) {
+export interface LinkableAccount {
+  id: number;
+  name: string;
+}
+
+const NO_LINK = "none";
+
+export function CategoriesEditor({
+  groups: initialGroups,
+  accounts,
+}: {
+  groups: CategoryGroupAdmin[];
+  accounts: LinkableAccount[];
+}) {
   const [groups, setGroups] = useState(initialGroups);
   // Re-sync local (optimistically reordered) state whenever the server sends
   // fresh props, e.g. after another tab's edit — the "adjust state during
@@ -112,6 +126,7 @@ export function CategoriesEditor({ groups: initialGroups }: { groups: CategoryGr
                 key={group.id}
                 group={group}
                 allGroups={groups}
+                accounts={accounts}
                 onCategoriesReordered={handleCategoriesReordered}
                 onCategoryMoved={handleCategoryMoved}
               />
@@ -132,11 +147,13 @@ export function CategoriesEditor({ groups: initialGroups }: { groups: CategoryGr
 function GroupBlock({
   group,
   allGroups,
+  accounts,
   onCategoriesReordered,
   onCategoryMoved,
 }: {
   group: CategoryGroupAdmin;
   allGroups: CategoryGroupAdmin[];
+  accounts: LinkableAccount[];
   onCategoriesReordered: (groupId: number, nextCategories: CategoryAdmin[]) => void;
   onCategoryMoved: (categoryId: number, fromGroupId: number, toGroupId: number) => void;
 }) {
@@ -236,6 +253,7 @@ function GroupBlock({
                 category={category}
                 group={group}
                 allGroups={allGroups}
+                accounts={accounts}
                 onMove={onCategoryMoved}
               />
             ))}
@@ -251,11 +269,13 @@ function CategoryBlock({
   category,
   group,
   allGroups,
+  accounts,
   onMove,
 }: {
   category: CategoryAdmin;
   group: CategoryGroupAdmin;
   allGroups: CategoryGroupAdmin[];
+  accounts: LinkableAccount[];
   onMove: (categoryId: number, fromGroupId: number, toGroupId: number) => void;
 }) {
   const [pending, startTransition] = useTransition();
@@ -270,6 +290,16 @@ function CategoryBlock({
     setError(null);
     startTransition(async () => {
       await setCategoryHiddenAction(category.id, !hidden);
+    });
+  }
+
+  function setLinkedAccount(value: string | null) {
+    const accountId = value == null || value === NO_LINK ? null : Number(value);
+    if (accountId === category.linkedAccountId) return;
+    setError(null);
+    startTransition(async () => {
+      const result = await setCategoryLinkedAccountAction(category.id, accountId);
+      if (!result.ok) setError(result.error);
     });
   }
 
@@ -312,6 +342,33 @@ function CategoryBlock({
             {category.hiddenFrom === "0000-01" ? "Hidden" : `Hidden from ${category.hiddenFrom}`}
           </span>
         )}
+        <Select
+          value={category.linkedAccountId == null ? NO_LINK : String(category.linkedAccountId)}
+          onValueChange={setLinkedAccount}
+        >
+          <SelectTrigger
+            size="sm"
+            title="Available follows this account's balance"
+            className={cn(
+              "h-6 max-w-36 border-none bg-transparent px-1.5 text-xs shadow-none hover:bg-muted",
+              category.linkedAccountId == null && "text-muted-foreground"
+            )}
+          >
+            <SelectValue>
+              {category.linkedAccountId == null
+                ? "Follow account…"
+                : `↔ ${accounts.find((a) => a.id === category.linkedAccountId)?.name ?? "account"}`}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NO_LINK}>No account</SelectItem>
+            {accounts.map((a) => (
+              <SelectItem key={a.id} value={String(a.id)}>
+                {a.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         {otherGroups.length > 0 && (
           <Select
             value=""

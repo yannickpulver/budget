@@ -48,7 +48,10 @@ CREATE TABLE categories (
   hidden_from TEXT,
   monthly_target INTEGER,
   target_type TEXT NOT NULL DEFAULT 'monthly',
-  target_date TEXT
+  target_date TEXT,
+  linked_account_id INTEGER REFERENCES accounts(id),
+  linked_from TEXT,
+  linked_offset INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
