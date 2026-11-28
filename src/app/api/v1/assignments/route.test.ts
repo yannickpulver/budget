@@ -88,10 +88,21 @@ describe("POST /api/v1/assignments", () => {
     expect(assigned()).toEqual({ [groceries]: 600, [transport]: 400 });
   });
 
+  it("moves a negative amount back out of the category", async () => {
+    const { groceries, transport, assigned } = await seed();
+    const { POST } = await import("./route");
+
+    await POST(postReq({ month: "2025-01", categoryId: groceries, amount: 1000 }));
+    expect((await POST(postReq({ month: "2025-01", categoryId: groceries, amount: -300 }))).status).toBe(200);
+    expect(assigned()).toEqual({ [groceries]: 700 });
+
+    await POST(postReq({ month: "2025-01", categoryId: groceries, fromCategoryId: transport, amount: -200 }));
+    expect(assigned()).toEqual({ [groceries]: 500, [transport]: 200 });
+  });
+
   it.each([
     ["a bad month", { month: "2025-13", amount: 1000 }],
     ["a zero amount", { month: "2025-01", amount: 0 }],
-    ["a negative amount", { month: "2025-01", amount: -500 }],
     ["a fractional amount", { month: "2025-01", amount: 10.5 }],
     ["an unknown category", { month: "2025-01", amount: 1000, categoryId: 9999 }],
     ["an unknown source category", { month: "2025-01", amount: 1000, fromCategoryId: 9999 }],

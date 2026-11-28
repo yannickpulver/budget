@@ -259,3 +259,120 @@ describe("PATCH /api/v1/transactions/:id", () => {
     expect(q.getTransactionById(toId, db)?.amount).toBe(7500);
   });
 });
+
+describe("PATCH /api/v1/transactions/:id moves", () => {
+  it("moves a plain transaction to another account with accountId", async () => {
+    const { db, q, id, other } = await seed();
+    const { PATCH } = await import("./route");
+
+    const res = await PATCH(patchReq(id, { accountId: other, memo: "moved" }), params(id));
+
+    expect(res.status).toBe(200);
+    expect(q.getTransactionById(id, db)).toMatchObject({ accountId: other, memo: "moved", payee: "Backblaze" });
+  });
+
+  it("turns a plain transaction into a transfer with transferAccountId, as one undo step", async () => {
+    const { db, q, id, account, other } = await seed();
+    const { PATCH } = await import("./route");
+    const { POST: undo } = await import("../../undo/route");
+
+    const res = await PATCH(patchReq(id, { transferAccountId: other, memo: "" }), params(id));
+
+    expect(res.status).toBe(200);
+    expect(q.getTransactionById(id, db)).toMatchObject({ accountId: account, transferAccountId: other, memo: "Backblaze" });
+    expect(q.getAccountRegister(other, {}, db).rows).toMatchObject([{ amount: 339, transferAccountId: account }]);
+
+    await undo(new Request("http://localhost/api/v1/undo", { method: "POST", headers: { authorization: "Bearer test-token" } }));
+    expect(q.getTransactionById(id, db)).toMatchObject({ transferAccountId: null, memo: "annual", payee: "Backblaze" });
+    expect(q.getAccountRegister(other, {}, db).rows).toHaveLength(0);
+  });
+
+  it.each([
+    ["the same account", (s: { account: number }) => ({ accountId: s.account }), "The transaction is already in that account."],
+    ["an unknown account", () => ({ transferAccountId: 9999 }), "Unknown account."],
+    ["both moves at once", (s: { other: number }) => ({ accountId: s.other, transferAccountId: s.other }), "Pass either accountId or transferAccountId, not both."],
+    ["a payee with a transfer", (s: { other: number }) => ({ transferAccountId: s.other, payee: "x" }), "A transfer has no payee; drop the payee change."],
+  ])("rejects %s, writing nothing", async (_label, body, error) => {
+    const s = await seed();
+    const { PATCH } = await import("./route");
+
+    const res = await PATCH(patchReq(s.id, body(s)), params(s.id));
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error });
+    expect(s.q.getTransactionById(s.id, s.db)).toMatchObject({ accountId: s.account, transferAccountId: null });
+  });
+
+  it("refuses to move a transfer leg with accountId", async () => {
+    const { db, q, account, other } = await seed();
+    const third = q.createAccount(db, { name: "Cash", type: "cash", startingBalance: 0, date: "2025-01-01" });
+    const { fromId } = q.createTransfer(db, {
+      fromAccountId: account,
+      toAccountId: other,
+      date: "2025-01-06",
+      amount: 5000,
+      memo: "",
+      cleared: false,
+      categoryId: null,
+    });
+    const { PATCH } = await import("./route");
+
+    const res = await PATCH(patchReq(fromId, { accountId: third }), params(fromId));
+
+    expect(res.status).toBe(400);
+    expect(q.getTransactionById(fromId, db)?.accountId).toBe(account);
+  });
+});
+
+describe("DELETE /api/v1/transactions/:id", () => {
+  function deleteReq(id: number, token = "test-token"): Request {
+    return new Request(`http://localhost/api/v1/transactions/${id}`, {
+      method: "DELETE",
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+  }
+
+  it("rejects a request with no token, deleting nothing", async () => {
+    const { db, q, id } = await seed();
+    const { DELETE } = await import("./route");
+
+    expect((await DELETE(deleteReq(id, ""), params(id))).status).toBe(401);
+    expect(q.getTransactionById(id, db)).not.toBeNull();
+  });
+
+  it("deletes a plain transaction", async () => {
+    const { db, q, id } = await seed();
+    const { DELETE } = await import("./route");
+
+    const res = await DELETE(deleteReq(id), params(id));
+
+    expect(res.status).toBe(200);
+    expect(q.getTransactionById(id, db)).toBeNull();
+  });
+
+  it("deletes both legs of a transfer", async () => {
+    const { db, q, account, other } = await seed();
+    const { fromId, toId } = q.createTransfer(db, {
+      fromAccountId: account,
+      toAccountId: other,
+      date: "2025-01-06",
+      amount: 5000,
+      memo: "",
+      cleared: false,
+      categoryId: null,
+    });
+    const { DELETE } = await import("./route");
+
+    expect((await DELETE(deleteReq(toId), params(toId))).status).toBe(200);
+    expect(q.getTransactionById(fromId, db)).toBeNull();
+    expect(q.getTransactionById(toId, db)).toBeNull();
+  });
+
+  it("404s on an unknown id", async () => {
+    await seed();
+    const { DELETE } = await import("./route");
+
+    expect((await DELETE(deleteReq(9999), params(9999))).status).toBe(404);
+  });
+});
+
