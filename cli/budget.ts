@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** budget — envelope budgeting from the command line, talking to a self-hosted server. */
 
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { Api } from "./api.ts";
@@ -17,7 +18,7 @@ const version = typeof BUDGET_VERSION === "string" ? BUDGET_VERSION : "dev";
 type Account = { id: number; name: string; type: string; closed: boolean; balance: number };
 type AccountsResponse = { currency: string; accounts: Account[] };
 
-type Category = { id: number; group: string; name: string; assigned: number; activity: number; available: number };
+type Category = { id: number; groupId: number; group: string; name: string; assigned: number; activity: number; available: number };
 type CategoriesResponse = { month: string; currency: string; readyToAssign: number; categories: Category[] };
 
 type TransactionRow = {
@@ -31,6 +32,19 @@ type TransactionRow = {
   transferAccountName: string | null;
 };
 type TransactionsResponse = { account: { id: number; name: string }; total: number; rows: TransactionRow[] };
+type SearchResponse = { total: number; rows: (TransactionRow & { accountName: string })[] };
+
+type ImportRow = {
+  line: number;
+  date: string;
+  payee: string;
+  categoryName: string | null;
+  amount: number;
+  status: "new" | "duplicate" | "revised";
+  existingAmount: number | null;
+  transferAccountName: string | null;
+};
+type ImportResponse = { ok: true; rows: ImportRow[]; count: number };
 
 type TransactionDetail = {
   id: number;
@@ -60,11 +74,18 @@ Commands:
   logout                       Delete the stored config
   accounts [--all]             Accounts with balances (--all includes closed)
   categories [YYYY-MM]         Ready to Assign and what's available per category
-  tx [account] [-n 20] [-s q]  Transactions of an account (default: default account)
+  category add <name> --group <group>   Add a category
+  category rename <category> <new name> Rename a category
+  category hide <category>              Hide a category from this month on
+  tx [account] [-n 20] [-s q]  Transactions of an account (default: default account);
+                               -s without an account searches all accounts
   add <amount> <payee> [-a account] [-c category] [-d YYYY-MM-DD] [-m memo] [--inflow] [--cleared]
-  edit <id> [--amount 17.50] [--inflow | --outflow] [-d YYYY-MM-DD] [-p payee] [-c category | --no-category] [-m memo] [--cleared | --uncleared]
-  transfer <amount> --from <account> --to <account> [-d YYYY-MM-DD] [-m memo] [--cleared]
+  edit <id> [--amount 17.50] [--inflow | --outflow] [-d YYYY-MM-DD] [-p payee] [-c category | --no-category] [-m memo] [--cleared | --uncleared] [--account <account> | --transfer-to <account>]
+  delete <id...>               Delete transactions (a transfer loses both legs)
+  transfer <amount> --from <account> --to <account> [-c category] [-d YYYY-MM-DD] [-m memo] [--cleared]
+  import <account> <file.csv> [--dry-run]  Import a budget-format CSV, skipping duplicates
   assign <amount> <category> [--from category] [--month YYYY-MM]
+  assign --set <amount> <category> [--from category] [--month YYYY-MM]  Set what's available to <amount>
   undo                         Undo the last change
   version                     Print the version
 
@@ -89,8 +110,7 @@ async function listAccounts(api: Api): Promise<Account[]> {
 async function resolveCategory(api: Api, query: string, month: string) {
   const { categories } = await api.get<CategoriesResponse>(`/categories?month=${encodeURIComponent(month)}`);
   const items = categories.map((category) => ({
-    id: category.id,
-    name: category.name,
+    ...category,
     qualifiedName: `${category.group}/${category.name}`,
   }));
   return resolveName(items, query, "category");
@@ -247,22 +267,40 @@ async function transactions(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
   if (values.limit && !/^[1-9]\d*$/.test(values.limit)) throw new Error(`Invalid count "${values.limit}".`);
   const { api, config } = connect();
-  const query = positionals[1] ?? config.defaultAccount;
-  if (!query) throw new Error("No account given and no default account set.");
-
-  const account = resolveName(await listAccounts(api), query, "account");
   const params = new URLSearchParams();
   if (values.search) params.set("search", values.search);
   if (values.limit) params.set("limit", values.limit);
-  const search = params.toString();
-  const path = `/accounts/${account.id}/transactions${search === "" ? "" : `?${search}`}`;
-  const response = await api.get<TransactionsResponse>(path);
+  const search = params.toString() === "" ? "" : `?${params.toString()}`;
+
+  const payeeCell = (row: TransactionRow) =>
+    row.transferAccountName ? `Transfer: ${row.transferAccountName}` : (row.payee ?? "");
+
+  // A search without an account looks through all accounts.
+  if (positionals[1] === undefined && values.search) {
+    const response = await api.get<SearchResponse>(`/transactions${search}`);
+    if (values.json) return printJson(response);
+    const rows = response.rows.map((row) => [
+      `#${row.id}`,
+      row.date,
+      row.accountName,
+      payeeCell(row),
+      row.categoryName ?? "",
+      formatMoney(row.amount),
+      row.cleared ? "✓" : "",
+    ]);
+    return printLines(table(rows, ["l", "l", "l", "l", "l", "r", "l"]));
+  }
+
+  const query = positionals[1] ?? config.defaultAccount;
+  if (!query) throw new Error("No account given and no default account set.");
+  const account = resolveName(await listAccounts(api), query, "account");
+  const response = await api.get<TransactionsResponse>(`/accounts/${account.id}/transactions${search}`);
   if (values.json) return printJson(response);
 
   const rows = response.rows.map((row) => [
     `#${row.id}`,
     row.date,
-    row.transferAccountName ? `Transfer: ${row.transferAccountName}` : (row.payee ?? ""),
+    payeeCell(row),
     row.categoryName ?? "",
     formatMoney(row.amount),
     row.cleared ? "✓" : "",
@@ -341,6 +379,8 @@ async function edit(args: string[]): Promise<void> {
     outflow: { type: "boolean" },
     cleared: { type: "boolean" },
     uncleared: { type: "boolean" },
+    account: { type: "string" },
+    "transfer-to": { type: "string" },
   } as const;
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
 
@@ -350,6 +390,7 @@ async function edit(args: string[]): Promise<void> {
   if (values.category && values["no-category"]) throw new Error("Pass either -c or --no-category, not both.");
   if (values.cleared && values.uncleared) throw new Error("Pass either --cleared or --uncleared, not both.");
   if (values.inflow && values.outflow) throw new Error("Pass either --inflow or --outflow, not both.");
+  if (values.account && values["transfer-to"]) throw new Error("Pass either --account or --transfer-to, not both.");
   if (values.date !== undefined && !isValidIsoDate(values.date)) {
     throw new Error(`Invalid date "${values.date}" (expected YYYY-MM-DD).`);
   }
@@ -367,6 +408,9 @@ async function edit(args: string[]): Promise<void> {
   const amount = resolveEditAmount(row.amount, magnitude, values.inflow === true, values.outflow === true);
   const date = values.date ?? row.date;
   const category = values.category ? await resolveCategory(api, values.category, date.slice(0, 7)) : null;
+  const accountList = values.account || values["transfer-to"] ? await listAccounts(api) : [];
+  const moveTo = values.account ? resolveName(accountList, values.account, "account") : null;
+  const transferTo = values["transfer-to"] ? resolveName(accountList, values["transfer-to"], "account") : null;
 
   const payload: Record<string, unknown> = {};
   if (values.date !== undefined) payload.date = values.date;
@@ -377,10 +421,12 @@ async function edit(args: string[]): Promise<void> {
   if (values.uncleared) payload.cleared = false;
   if (category) payload.categoryId = category.id;
   if (values["no-category"]) payload.categoryId = null;
+  if (moveTo) payload.accountId = moveTo.id;
+  if (transferTo) payload.transferAccountId = transferTo.id;
 
   if (Object.keys(payload).length === 0) {
     throw new Error(
-      "Nothing to change. Usage: budget edit <id> [--amount 17.50] [--inflow | --outflow] [-d YYYY-MM-DD] [-p payee] [-c category | --no-category] [-m memo] [--cleared | --uncleared]"
+      "Nothing to change. Usage: budget edit <id> [--amount 17.50] [--inflow | --outflow] [-d YYYY-MM-DD] [-p payee] [-c category | --no-category] [-m memo] [--cleared | --uncleared] [--account <account> | --transfer-to <account>]"
     );
   }
 
@@ -390,9 +436,30 @@ async function edit(args: string[]): Promise<void> {
   const merged = { ...row, ...payload } as TransactionDetail;
   const mergedCategory = values["no-category"] ? null : (category?.qualifiedName ?? row.categoryName);
   const changes = changedFields(editableFields(row, row.categoryName), editableFields(merged, mergedCategory));
+  if (moveTo) changes.push(`account ${row.accountName} → ${moveTo.name}`);
+  if (transferTo) changes.push(`${row.transferAccountName ? "transfer" : "payee"} ${row.transferAccountName ?? row.payee} → Transfer: ${transferTo.name}`);
   const name = row.transferAccountName ? `Transfer: ${row.transferAccountName}` : merged.payee;
-  const transfer = row.transferAccountId === null ? "" : " (transfer, both legs)";
+  const transfer = row.transferAccountId === null && !transferTo ? "" : " (transfer, both legs)";
   console.log(`Edited #${id}  ${name}  ${changes.join("  ")}${transfer}`);
+}
+
+async function deleteTransactions(args: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: commonOptions });
+  const ids = positionals.slice(1).map(Number);
+  if (ids.length === 0 || ids.some((id) => !Number.isInteger(id))) throw new Error("Usage: budget delete <id...>");
+
+  const { api } = connect();
+  const deleted: TransactionDetail[] = [];
+  for (const id of ids) {
+    const row = await api.get<TransactionDetail>(`/transactions/${id}`);
+    await api.delete<{ ok: true }>(`/transactions/${id}`);
+    deleted.push(row);
+    if (values.json) continue;
+    const name = row.transferAccountName ? `Transfer: ${row.transferAccountName}` : row.payee;
+    const transfer = row.transferAccountId === null ? "" : ", transfer, both legs";
+    console.log(`Deleted #${id}  ${name}  ${formatMoney(row.amount)}  (${row.accountName} · ${row.date}${transfer})`);
+  }
+  if (values.json) printJson({ ok: true, deleted });
 }
 
 async function transfer(args: string[]): Promise<void> {
@@ -400,6 +467,7 @@ async function transfer(args: string[]): Promise<void> {
     ...commonOptions,
     from: { type: "string" },
     to: { type: "string" },
+    category: { type: "string", short: "c" },
     date: { type: "string", short: "d" },
     memo: { type: "string", short: "m" },
     cleared: { type: "boolean" },
@@ -420,6 +488,10 @@ async function transfer(args: string[]): Promise<void> {
   const accountList = await listAccounts(api);
   const from = resolveName(accountList, values.from, "account");
   const to = resolveName(accountList, values.to, "account");
+  const category = values.category ? await resolveCategory(api, values.category, date.slice(0, 7)) : null;
+  if (category && (from.type === "tracking") === (to.type === "tracking")) {
+    throw new Error("A category only applies to a transfer between a budget and a tracking account.");
+  }
 
   const payload = {
     fromAccountId: from.id,
@@ -428,12 +500,13 @@ async function transfer(args: string[]): Promise<void> {
     amount,
     memo: values.memo ?? "",
     cleared: values.cleared === true,
-    categoryId: null,
+    categoryId: category?.id ?? null,
   };
   const response = await api.post<{ ok: true }>("/transfers", payload);
   if (values.json) return printJson({ ...payload, ...response });
 
-  console.log(`Transferred ${formatMoney(amount)}  ${from.name} → ${to.name}  (${payload.date})`);
+  const details = [category?.qualifiedName, payload.date].filter((part) => part !== undefined);
+  console.log(`Transferred ${formatMoney(amount)}  ${from.name} → ${to.name}  (${details.join(" · ")})`);
 }
 
 async function assign(args: string[]): Promise<void> {
@@ -441,32 +514,115 @@ async function assign(args: string[]): Promise<void> {
     ...commonOptions,
     from: { type: "string" },
     month: { type: "string" },
+    set: { type: "string" },
   } as const;
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
 
-  const rawAmount = positionals[1];
-  const categoryQuery = positionals.slice(2).join(" ");
+  // `assign <amount> <category>` moves an amount; `assign --set <amount> <category>` sets what's available.
+  const setting = values.set !== undefined;
+  const rawAmount = setting ? values.set : positionals[1];
+  const categoryQuery = positionals.slice(setting ? 1 : 2).join(" ");
   if (!rawAmount || categoryQuery === "") {
-    throw new Error("Usage: budget assign <amount> <category> [--from category] [--month YYYY-MM]");
+    throw new Error(
+      "Usage: budget assign <amount> <category> | budget assign --set <amount> <category> [--from category] [--month YYYY-MM]"
+    );
   }
   const parsed = parseMoneyInput(rawAmount);
-  if (parsed === null || parsed <= 0) throw new Error(`Invalid amount "${rawAmount}"`);
+  if (parsed === null || (!setting && parsed <= 0)) throw new Error(`Invalid amount "${rawAmount}"`);
   const month = values.month ?? currentMonth();
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error(`Invalid month "${month}" (expected YYYY-MM).`);
 
   const { api } = connect();
   const category = await resolveCategory(api, categoryQuery, month);
   const from = values.from ? await resolveCategory(api, values.from, month) : null;
+  const amount = setting ? parsed - category.available : parsed;
+  const source = from?.qualifiedName ?? "Ready to Assign";
 
-  const payload = { month, categoryId: category.id, fromCategoryId: from?.id ?? null, amount: parsed };
+  if (amount === 0) {
+    if (values.json) return printJson({ month, categoryId: category.id, amount: 0, ok: true });
+    console.log(`${category.qualifiedName} already has ${formatMoney(parsed)} available  (${month})`);
+    return;
+  }
+
+  const payload = { month, categoryId: category.id, fromCategoryId: from?.id ?? null, amount };
   const response = await api.post<{ ok: true }>("/assignments", payload);
   if (values.json) return printJson({ ...payload, ...response });
 
   const { readyToAssign } = await api.get<CategoriesResponse>(`/categories?month=${encodeURIComponent(month)}`);
-  const source = from?.qualifiedName ?? "Ready to Assign";
-  console.log(
-    `Assigned ${formatMoney(parsed)}  ${source} → ${category.qualifiedName}  (${month} · Ready to Assign ${formatMoney(readyToAssign)})`
-  );
+  const move =
+    amount > 0
+      ? `${formatMoney(amount)}  ${source} → ${category.qualifiedName}`
+      : `${formatMoney(-amount)}  ${category.qualifiedName} → ${source}`;
+  const prefix = setting ? `Set ${category.qualifiedName} to ${formatMoney(parsed)}: moved` : "Assigned";
+  console.log(`${prefix} ${move}  (${month} · Ready to Assign ${formatMoney(readyToAssign)})`);
+}
+
+async function category(args: string[]): Promise<void> {
+  const options = { ...commonOptions, group: { type: "string", short: "g" } } as const;
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
+  const [, action, query, ...rest] = positionals;
+  const { api } = connect();
+
+  if (action === "add") {
+    const name = [query, ...rest].filter((part) => part !== undefined).join(" ");
+    if (name === "" || !values.group) throw new Error("Usage: budget category add <name> --group <group>");
+    const { categories } = await api.get<CategoriesResponse>(`/categories?month=${currentMonth()}`);
+    const groups = [...new Map(categories.map((c) => [c.groupId, { id: c.groupId, name: c.group }])).values()];
+    const group = resolveName(groups, values.group, "group");
+    const response = await api.post<{ ok: true; id: number }>("/categories", { groupId: group.id, name });
+    if (values.json) return printJson({ groupId: group.id, name, ...response });
+    console.log(`Added category ${group.name}/${name.trim()}`);
+    return;
+  }
+
+  if (action === "rename" || action === "hide") {
+    const newName = rest.join(" ");
+    if (!query || (action === "rename" && newName === "")) {
+      throw new Error("Usage: budget category rename <category> <new name> | budget category hide <category>");
+    }
+    const target = await resolveCategory(api, query, currentMonth());
+    const payload = action === "rename" ? { name: newName } : { hidden: true };
+    const response = await api.patch<{ ok: true }>(`/categories/${target.id}`, payload);
+    if (values.json) return printJson({ id: target.id, ...payload, ...response });
+    console.log(
+      action === "rename"
+        ? `Renamed ${target.qualifiedName} → ${target.group}/${newName.trim()}`
+        : `Hid ${target.qualifiedName} from ${currentMonth()} on`
+    );
+    return;
+  }
+
+  throw new Error("Usage: budget category add|rename|hide …");
+}
+
+const importStatusLabels: Record<ImportRow["status"], string> = { new: "NEW", duplicate: "DUPLICATE", revised: "REVISED" };
+
+async function importCsv(args: string[]): Promise<void> {
+  const options = { ...commonOptions, "dry-run": { type: "boolean" } } as const;
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
+  const [, accountQuery, file] = positionals;
+  if (!accountQuery || !file) throw new Error("Usage: budget import <account> <file.csv> [--dry-run]");
+  const csv = readFileSync(file, "utf8");
+
+  const { api } = connect();
+  const account = resolveName(await listAccounts(api), accountQuery, "account");
+  const dryRun = values["dry-run"] === true;
+  const response = await api.post<ImportResponse>(`/accounts/${account.id}/import`, { csv, dryRun });
+  if (values.json) return printJson(response);
+
+  const rows = response.rows.map((row) => [
+    importStatusLabels[row.status],
+    row.date,
+    row.transferAccountName ? `Transfer: ${row.transferAccountName}` : row.payee,
+    row.categoryName ?? "",
+    row.existingAmount === null ? formatMoney(row.amount) : `${formatMoney(row.existingAmount)} → ${formatMoney(row.amount)}`,
+  ]);
+  printLines(table(rows, ["l", "l", "l", "l", "r"]));
+
+  const count = (status: ImportRow["status"]) => response.rows.filter((row) => row.status === status).length;
+  const summary = `${count("new")} new, ${count("revised")} revised, ${count("duplicate")} duplicates skipped`;
+  console.log("");
+  console.log(dryRun ? `Dry run for ${account.name}: ${summary}. Nothing written.` : `Imported into ${account.name}: ${summary}.`);
 }
 
 async function undo(args: string[]): Promise<void> {
@@ -486,10 +642,13 @@ const commands: Record<string, ((args: string[]) => void | Promise<void>) | unde
   logout,
   accounts,
   categories,
+  category,
   tx: transactions,
   add,
   edit,
+  delete: deleteTransactions,
   transfer,
+  import: importCsv,
   assign,
   undo,
   version: printVersion,

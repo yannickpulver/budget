@@ -229,10 +229,14 @@ in the `.env` next to `docker-compose.yml`, e.g.
 `API_TOKEN=$(openssl rand -hex 32)`, and restart the container.
 
 ```
-GET  /api/v1/accounts[?all=1]            GET  /api/v1/categories[?month=YYYY-MM]
-GET  /api/v1/accounts/:id/transactions   GET  /api/v1/payees
-POST /api/v1/transactions                POST /api/v1/transfers
-POST /api/v1/undo
+GET  /api/v1/accounts[?all=1]            GET    /api/v1/categories[?month=YYYY-MM]
+GET  /api/v1/accounts/:id/transactions   POST   /api/v1/categories
+POST /api/v1/accounts/:id/import         PATCH  /api/v1/categories/:id
+GET  /api/v1/transactions?search=        GET    /api/v1/payees
+POST /api/v1/transactions                POST   /api/v1/transfers
+GET  /api/v1/transactions/:id            POST   /api/v1/assignments
+PATCH /api/v1/transactions/:id           POST   /api/v1/undo
+DELETE /api/v1/transactions/:id
 ```
 
 All of these take `Authorization: Bearer <API_TOKEN>`; amounts are signed
@@ -266,10 +270,17 @@ budget login https://budget.example # asks for the token, offers a default accou
 ```
 budget accounts [--all]             accounts with balances
 budget categories [YYYY-MM]         Ready to Assign and available per category
-budget tx [account] [-n 20] [-s q]  an account's transactions
+budget category add <name> --group <group>   add a category
+budget category rename <category> <new name> rename a category
+budget category hide <category>              hide a category from this month on
+budget tx [account] [-n 20] [-s q]  an account's transactions; -s without an account searches all
 budget add <amount> <payee> [-a account] [-c category] [-d YYYY-MM-DD] [-m memo] [--inflow] [--cleared]
-budget transfer <amount> --from <account> --to <account> [-d YYYY-MM-DD] [-m memo] [--cleared]
+budget edit <id> [--amount 17.50] [-d …] [-p payee] [-c category] [-m memo] [--account <account> | --transfer-to <account>]
+budget delete <id...>               delete transactions (a transfer loses both legs)
+budget transfer <amount> --from <account> --to <account> [-c category] [-d YYYY-MM-DD] [-m memo] [--cleared]
+budget import <account> <file.csv> [--dry-run]  import a CSV like the import dialog, skipping duplicates
 budget assign <amount> <category> [--from category] [--month YYYY-MM]
+budget assign --set <amount> <category>       set what's available to <amount>
 budget undo                         undo the last change
 budget logout                       forget the stored config
 budget --version                    print the installed version

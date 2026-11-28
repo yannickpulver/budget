@@ -1,9 +1,20 @@
-import { requireApiToken, fromActionResult, json, parseBody } from "@/lib/api-auth";
+import { requireApiToken, json, parseBody } from "@/lib/api-auth";
 import { db } from "@/db";
-import { getTransactionById, type TransactionEditInput } from "@/lib/queries";
-import { updateTransactionAction } from "@/app/accounts/actions";
+import {
+  convertTransactionToTransfer,
+  getAccountDetail,
+  getTransactionById,
+  moveTransaction,
+  updateTransaction,
+  type TransactionEditInput,
+} from "@/lib/queries";
+import { deleteTransactionAction } from "@/app/accounts/actions";
+import { refresh } from "@/app/accounts/refresh";
+import { withUndoStep } from "@/lib/undo";
+import { isValidIsoDate, isValidNumber } from "@/lib/validation";
 
-type Patch = Partial<TransactionEditInput>;
+/** Field edits plus the two moves: `accountId` (plain rows) and `transferAccountId` (to a transfer). */
+type Patch = Partial<TransactionEditInput> & { accountId?: number; transferAccountId?: number };
 
 function toPatch(body: unknown): Patch | null {
   if (typeof body !== "object" || body === null) return null;
@@ -34,6 +45,14 @@ function toPatch(body: unknown): Patch | null {
     if (b.categoryId !== null && typeof b.categoryId !== "number") return null;
     patch.categoryId = b.categoryId;
   }
+  if (Object.hasOwn(b, "accountId")) {
+    if (!Number.isInteger(b.accountId)) return null;
+    patch.accountId = b.accountId as number;
+  }
+  if (Object.hasOwn(b, "transferAccountId")) {
+    if (!Number.isInteger(b.transferAccountId)) return null;
+    patch.transferAccountId = b.transferAccountId as number;
+  }
 
   return patch;
 }
@@ -53,7 +72,32 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   return json(row);
 }
 
-/** PATCH /api/v1/transactions/:id — update any subset of the row's fields; `categoryId: null` clears it. */
+/** Why `patch` can't apply to `row`, or null when it can. */
+function patchError(row: NonNullable<ReturnType<typeof getTransactionById>>, patch: Patch): string | null {
+  const isTransfer = row.transferAccountId !== null;
+  if (patch.accountId !== undefined && patch.transferAccountId !== undefined) {
+    return "Pass either accountId or transferAccountId, not both.";
+  }
+  if (isTransfer && Object.hasOwn(patch, "payee")) return "Cannot change a transfer's payee.";
+  if (patch.transferAccountId !== undefined && Object.hasOwn(patch, "payee")) {
+    return "A transfer has no payee; drop the payee change.";
+  }
+  if (patch.accountId !== undefined && isTransfer) {
+    return "Cannot move a transfer leg to another account; retarget the transfer instead.";
+  }
+  for (const target of [patch.accountId, patch.transferAccountId]) {
+    if (target === undefined) continue;
+    if (!getAccountDetail(target, db)) return "Unknown account.";
+    if (target === row.accountId) return "The transaction is already in that account.";
+  }
+  return null;
+}
+
+/**
+ * PATCH /api/v1/transactions/:id — update any subset of the row's fields; `categoryId: null` clears it.
+ * `accountId` moves a plain row to another account; `transferAccountId` turns the row into a transfer
+ * (or retargets one). Field edits and the move form one undo step.
+ */
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }): Promise<Response> {
   const denied = requireApiToken(req);
   if (denied) return denied;
@@ -68,9 +112,8 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
 
   const row = getTransactionById(id, db);
   if (!row) return json({ error: "Transaction not found" }, 404);
-  if (row.transferAccountId !== null && Object.hasOwn(patch, "payee")) {
-    return json({ error: "Cannot change a transfer's payee." }, 400);
-  }
+  const error = patchError(row, patch);
+  if (error) return json({ error }, 400);
 
   const merged: TransactionEditInput = {
     date: patch.date ?? row.date,
@@ -80,6 +123,31 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     cleared: patch.cleared ?? row.cleared,
     categoryId: Object.hasOwn(patch, "categoryId") ? (patch.categoryId ?? null) : row.categoryId,
   };
+  if (!isValidIsoDate(merged.date)) return json({ error: "Invalid date (expected YYYY-MM-DD)." }, 400);
+  if (merged.amount === 0) return json({ error: "Enter an outflow or inflow amount." }, 400);
+  if (!isValidNumber(merged.amount)) return json({ error: "Amount is not a valid number." }, 400);
 
-  return fromActionResult(await updateTransactionAction(id, row.accountId, row.transferAccountId, merged));
+  withUndoStep("Edit transaction", () => {
+    updateTransaction(db, id, { ...merged, payee: merged.payee.trim(), memo: merged.memo.trim(), amount: Math.round(merged.amount) });
+    if (patch.accountId !== undefined) moveTransaction(db, id, patch.accountId);
+    if (patch.transferAccountId !== undefined) convertTransactionToTransfer(db, id, patch.transferAccountId);
+  });
+  refresh(row.accountId, row.transferAccountId, patch.accountId, patch.transferAccountId);
+  return json({ ok: true });
+}
+
+/** DELETE /api/v1/transactions/:id — delete the row; a transfer loses both legs. */
+export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }): Promise<Response> {
+  const denied = requireApiToken(req);
+  if (denied) return denied;
+
+  const { id: idParam } = await params;
+  const id = Number(idParam);
+  if (!Number.isInteger(id)) return json({ error: "Transaction not found" }, 404);
+
+  const row = getTransactionById(id, db);
+  if (!row) return json({ error: "Transaction not found" }, 404);
+
+  await deleteTransactionAction(id, row.accountId, row.transferAccountId);
+  return json({ ok: true });
 }

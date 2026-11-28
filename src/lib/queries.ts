@@ -1592,6 +1592,14 @@ export function deleteTransaction(dbi: DB, id: number): void {
   dbi.delete(schema.transactions).where(eq(schema.transactions.id, id)).run();
 }
 
+/** Move a plain transaction to another account. Transfers move via `convertTransactionToTransfer`. */
+export function moveTransaction(dbi: DB, id: number, accountId: number): void {
+  const original = dbi.select().from(schema.transactions).where(eq(schema.transactions.id, id)).get();
+  if (!original) throw new Error("Transaction not found.");
+  if (original.transferAccountId != null) throw new Error("Cannot move a transfer leg to another account.");
+  dbi.update(schema.transactions).set({ accountId }).where(eq(schema.transactions.id, id)).run();
+}
+
 /** Flip a transaction's cleared flag. Syncs the mirror leg for transfers. */
 export function toggleTransactionCleared(dbi: DB, id: number): void {
   const original = dbi.select().from(schema.transactions).where(eq(schema.transactions.id, id)).get();

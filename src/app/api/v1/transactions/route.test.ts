@@ -126,3 +126,63 @@ describe("POST /api/v1/transactions", () => {
     expect(db.select().from(schema.transactions).all()).toHaveLength(0);
   });
 });
+
+describe("GET /api/v1/transactions", () => {
+  function getReq(query: string, token = "test-token"): Request {
+    return new Request(`http://localhost/api/v1/transactions${query}`, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+  }
+
+  async function seedTwoAccounts() {
+    const { db, a } = await seedAccount();
+    const q = await import("@/lib/queries");
+    const b = q.createAccount(db, { name: "Card", type: "credit", startingBalance: 0, date: "2025-01-01" });
+    const base = { memo: "", cleared: false, categoryId: null };
+    q.createTransaction(db, { ...base, accountId: a, date: "2025-01-03", payee: "Coop", amount: -1000 });
+    q.createTransaction(db, { ...base, accountId: b, date: "2025-01-05", payee: "Coop City", amount: -2000 });
+    q.createTransaction(db, { ...base, accountId: b, date: "2025-01-04", payee: "Migros", amount: -3000 });
+    return { a, b };
+  }
+
+  it("rejects a request with no token", async () => {
+    await seedAccount();
+    const { GET } = await import("./route");
+
+    expect((await GET(getReq("?search=coop", ""))).status).toBe(401);
+  });
+
+  it("searches every account, newest first, naming each row's account", async () => {
+    const { a, b } = await seedTwoAccounts();
+    const { GET } = await import("./route");
+
+    const res = await GET(getReq("?search=coop"));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      total: 2,
+      rows: [
+        { payee: "Coop City", accountId: b, accountName: "Card" },
+        { payee: "Coop", accountId: a, accountName: "Checking" },
+      ],
+    });
+  });
+
+  it("caps the rows at limit but reports the full total", async () => {
+    await seedTwoAccounts();
+    const { GET } = await import("./route");
+
+    const body = (await (await GET(getReq("?limit=1"))).json()) as { total: number; rows: unknown[] };
+
+    expect(body.rows).toHaveLength(1);
+    expect(body.total).toBeGreaterThanOrEqual(3);
+  });
+
+  it("rejects an invalid limit", async () => {
+    await seedAccount();
+    const { GET } = await import("./route");
+
+    expect((await GET(getReq("?limit=0"))).status).toBe(400);
+  });
+});
+
