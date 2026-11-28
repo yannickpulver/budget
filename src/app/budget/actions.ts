@@ -3,7 +3,7 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import * as schema from "@/db/schema";
-import { adjustAssignment, currentMonth, getBudgetView } from "@/lib/queries";
+import { adjustAssignment, currentMonth, getBudgetView, linkedAssignmentError } from "@/lib/queries";
 import { withUndoStep } from "@/lib/undo";
 import { isValidNumber } from "@/lib/validation";
 // Shared refresh (revalidates the layout too, keeping the undo toolbar fresh);
@@ -21,15 +21,31 @@ function upsertAssignment(month: string, categoryId: number, amount: number): vo
     .run();
 }
 
+export type BudgetActionResult = { ok: true } | { ok: false; error: string };
+
+function storedAssignment(month: string, categoryId: number): number {
+  return (
+    db
+      .select({ amount: schema.assignments.amount })
+      .from(schema.assignments)
+      .where(and(eq(schema.assignments.month, month), eq(schema.assignments.categoryId, categoryId)))
+      .get()?.amount ?? 0
+  );
+}
+
 /** Set the assigned amount (minor units) for a category in a month. */
 export async function setAssigned(
   month: string,
   categoryId: number,
   amount: number
-): Promise<void> {
-  if (!isValidNumber(amount)) return;
-  withUndoStep("Assign", () => upsertAssignment(month, categoryId, Math.round(amount)));
+): Promise<BudgetActionResult> {
+  if (!isValidNumber(amount)) return { ok: false, error: "Invalid amount." };
+  const rounded = Math.round(amount);
+  const error = linkedAssignmentError(month, categoryId, rounded - storedAssignment(month, categoryId));
+  if (error) return { ok: false, error };
+  withUndoStep("Assign", () => upsertAssignment(month, categoryId, rounded));
   refresh();
+  return { ok: true };
 }
 
 /** Set or clear (null) a category's monthly assignment target. Resets it to the monthly goal type. */
@@ -86,10 +102,12 @@ export async function moveMoney(
   fromCategoryId: number | null,
   toCategoryId: number | null,
   amount: number
-): Promise<void> {
-  if (!isValidNumber(amount) || amount <= 0) return;
-  if (fromCategoryId === toCategoryId) return;
+): Promise<BudgetActionResult> {
+  if (!isValidNumber(amount) || amount <= 0) return { ok: false, error: "Invalid amount." };
+  if (fromCategoryId === toCategoryId) return { ok: false, error: "Source and target are the same." };
   const rounded = Math.round(amount);
+  const error = fromCategoryId == null ? null : linkedAssignmentError(month, fromCategoryId, -rounded);
+  if (error) return { ok: false, error };
   withUndoStep("Move money", () =>
     db.transaction((tx) => {
       if (fromCategoryId != null) adjustAssignment(tx, month, fromCategoryId, -rounded);
@@ -97,6 +115,7 @@ export async function moveMoney(
     })
   );
   refresh();
+  return { ok: true };
 }
 
 /**
@@ -141,7 +160,9 @@ function releaseAvailableToRta(tx: Tx, month: string, categoryId: number): boole
     .groups.flatMap((g) => g.categories)
     .find((c) => c.id === categoryId);
   if (!category || category.available < 0) return false;
-  if (category.available > 0) adjustAssignment(tx, month, categoryId, -category.available);
+  // A linked category can only give back what hasn't reached its account yet.
+  const releasable = category.linked ? category.linked.pending : category.available;
+  if (releasable > 0) adjustAssignment(tx, month, categoryId, -releasable);
   return true;
 }
 

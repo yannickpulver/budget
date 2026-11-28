@@ -14,6 +14,7 @@ import {
   reorderCategoryGroups as reorderCategoryGroupsRow,
   setCategoryGroupHidden as setCategoryGroupHiddenRow,
   setCategoryHiddenFrom as setCategoryHiddenFromRow,
+  setCategoryLinkedAccount,
   type SettingsResult,
 } from "@/lib/queries";
 import { withUndoStep } from "@/lib/undo";
@@ -105,4 +106,12 @@ export async function moveCategoryToGroupAction(id: number, groupId: number): Pr
   withUndoStep("Move category", () => moveCategoryToGroupRow(db, id, groupId));
   refresh();
   return { ok: true };
+}
+
+export async function setCategoryLinkedAccountAction(id: number, accountId: number | null): Promise<ActionResult> {
+  const result = withUndoStep(accountId == null ? "Unlink account" : "Link account", () =>
+    setCategoryLinkedAccount(db, id, accountId)
+  );
+  if (result.ok) refresh();
+  return result;
 }

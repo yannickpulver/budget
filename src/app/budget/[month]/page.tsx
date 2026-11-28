@@ -433,6 +433,9 @@ function Row({
   );
   const avgHint =
     category.avgSpend != null ? `ø ${currency} ${formatMoneyWhole(category.avgSpend)}` : undefined;
+  const linkedHint = category.linked
+    ? `↔ ${category.linked.accountName}${category.linked.pending > 0 ? ` · ${formatMoney(category.linked.pending)} coming` : ""}`
+    : undefined;
 
   return (
     <CategoryContextMenu categoryId={category.id} month={month}>
@@ -440,6 +443,14 @@ function Row({
         <div className="hidden min-w-0 items-center justify-between gap-2 pr-2 md:flex">
           <div className="flex min-w-0 items-center gap-1.5">
             <span className="truncate text-sm">{category.name}</span>
+            {linkedHint && (
+              <span
+                className="shrink-0 text-xs text-muted-foreground"
+                title="Available follows this account's balance, plus money assigned but not yet transferred in"
+              >
+                {linkedHint}
+              </span>
+            )}
             {category.avgSpend != null && (
               <span
                 className="shrink-0 text-xs tabular-nums text-muted-foreground/50"
@@ -454,7 +465,7 @@ function Row({
 
         <BudgetRowSheet
           name={category.name}
-          hint={avgHint}
+          hint={linkedHint ?? avgHint}
           underfunded={underfunded}
           remaining={formatMoney(category.goal?.remaining ?? 0)}
           assignCell={assignCell}
