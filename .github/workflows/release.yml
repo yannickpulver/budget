@@ -33,9 +33,6 @@ jobs:
           - os: macos-latest
             target: bun-darwin-arm64
             slug: darwin-arm64
-          - os: macos-15-intel
-            target: bun-darwin-x64
-            slug: darwin-x64
           - os: ubuntu-latest
             target: bun-linux-x64
             slug: linux-x64
@@ -198,7 +195,6 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/budget-${{ needs.version.outputs.version }}-darwin-arm64.tar.gz
-            artifacts/budget-${{ needs.version.outputs.version }}-darwin-x64.tar.gz
             artifacts/budget-${{ needs.version.outputs.version }}-linux-x64.tar.gz
             artifacts/budget-${{ needs.version.outputs.version }}-linux-arm64.tar.gz
 
@@ -215,7 +211,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release download "$TAG" -R "${{ github.repository }}" --pattern 'budget-*.tar.gz'
-          for slug in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+          for slug in darwin-arm64 linux-x64 linux-arm64; do
             sum=$(sha256sum "budget-$VERSION-$slug.tar.gz" | cut -d' ' -f1)
             echo "sha_${slug//-/_}=$sum" >> "$GITHUB_OUTPUT"
           done
@@ -231,7 +227,6 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
           SHA_DARWIN_ARM64: ${{ steps.sha.outputs.sha_darwin_arm64 }}
-          SHA_DARWIN_X64: ${{ steps.sha.outputs.sha_darwin_x64 }}
           SHA_LINUX_X64: ${{ steps.sha.outputs.sha_linux_x64 }}
           SHA_LINUX_ARM64: ${{ steps.sha.outputs.sha_linux_arm64 }}
         run: |
@@ -245,14 +240,10 @@ jobs:
             license "MIT"
 
             on_macos do
-              on_arm do
-                url "https://github.com/yannickpulver/budget/releases/download/$TAG/budget-$VERSION-darwin-arm64.tar.gz"
-                sha256 "$SHA_DARWIN_ARM64"
-              end
-              on_intel do
-                url "https://github.com/yannickpulver/budget/releases/download/$TAG/budget-$VERSION-darwin-x64.tar.gz"
-                sha256 "$SHA_DARWIN_X64"
-              end
+              url "https://github.com/yannickpulver/budget/releases/download/$TAG/budget-$VERSION-darwin-arm64.tar.gz"
+              sha256 "$SHA_DARWIN_ARM64"
+
+              depends_on arch: :arm64
             end
 
             on_linux do
