@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,6 +66,34 @@ describe("fresh database bootstrap", () => {
     expect(getSidebarData(second.db).netWorth).toBe(0);
     second.sqlite.close();
   });
+
+  it("lets several processes open the same brand-new file at the same moment", async () => {
+    // Everything is loaded up front, so all processes reach the bootstrap together.
+    const script = `(async () => {
+      await import("drizzle-orm/better-sqlite3/migrator");
+      await import("./src/db/schema.ts");
+      while (Date.now() < Number(process.env.START_AT));
+      const loaded = await import("./src/db/index.ts");
+      const { sqlite } = loaded.default ?? loaded;
+      sqlite.prepare("SELECT 1 FROM accounts").get();
+    })().catch((error) => { console.error(error); process.exit(1); });`;
+    const startAt = String(Date.now() + 2000);
+
+    const errors = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        new Promise<string>((resolve) => {
+          const child = spawn(process.execPath, ["--import", "tsx", "-e", script], {
+            env: { ...process.env, DATABASE_PATH: dbPath, START_AT: startAt },
+          });
+          let stderr = "";
+          child.stderr.on("data", (chunk) => (stderr += chunk));
+          child.on("close", (code) => resolve(code === 0 ? "" : stderr));
+        })
+      )
+    );
+
+    expect(errors.filter(Boolean)).toEqual([]);
+  }, 30_000);
 
   it("creating the first account seeds the starter categories and the budget/sidebar views reflect it", async () => {
     const { db, sqlite } = await import("@/db");
