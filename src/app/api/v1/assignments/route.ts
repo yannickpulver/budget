@@ -1,18 +1,17 @@
 import { inArray } from "drizzle-orm";
-import { requireApiToken, json, parseBody } from "@/lib/api-auth";
+import { fromActionResult, requireApiToken, json, parseBody } from "@/lib/api-auth";
 import { db } from "@/db";
 import * as schema from "@/db/schema";
-import { moveMoney } from "@/app/budget/actions";
+import { moveMoney, setAssigned } from "@/app/budget/actions";
+import { isInt, isMonth, parseObject } from "@/lib/api-input";
 import { isValidNumber } from "@/lib/validation";
-
-const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 type AssignInput = { month: string; categoryId: number; fromCategoryId: number | null; amount: number };
 
 function toInput(body: unknown): AssignInput | null {
   if (typeof body !== "object" || body === null) return null;
   const b = body as Record<string, unknown>;
-  if (typeof b.month !== "string" || !MONTH_RE.test(b.month)) return null;
+  if (!isMonth(b.month)) return null;
   if (!Number.isInteger(b.categoryId)) return null;
   if (b.fromCategoryId !== null && b.fromCategoryId !== undefined && !Number.isInteger(b.fromCategoryId)) return null;
   if (typeof b.amount !== "number" || !Number.isInteger(b.amount) || b.amount === 0 || !isValidNumber(b.amount)) {
@@ -50,4 +49,19 @@ export async function POST(req: Request): Promise<Response> {
       : await moveMoney(input.month, input.categoryId, input.fromCategoryId, -input.amount);
   if (!result.ok) return json({ error: result.error }, 400);
   return json({ ok: true });
+}
+
+/** PUT /api/v1/assignments — set what's assigned to a category in `month` to exactly `amount` (minor units). */
+export async function PUT(req: Request): Promise<Response> {
+  const denied = requireApiToken(req);
+  if (denied) return denied;
+
+  const body = await parseObject(req);
+  if (!body || !isMonth(body.month) || !isInt(body.categoryId) || !isInt(body.amount)) {
+    return json({ error: "Invalid request body." }, 400);
+  }
+  const found = db.select().from(schema.categories).where(inArray(schema.categories.id, [body.categoryId])).get();
+  if (!found) return json({ error: "Unknown category." }, 400);
+
+  return fromActionResult(await setAssigned(body.month, body.categoryId, body.amount));
 }

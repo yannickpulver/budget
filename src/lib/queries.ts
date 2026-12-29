@@ -761,6 +761,8 @@ export interface AccountBalance {
   icon: string | null;
   /** Month (YYYY-MM) from which this account is hidden in the sidebar; null = never. */
   hiddenFrom: string | null;
+  /** For giftcards: the category new transactions default to. Null otherwise. */
+  linkedCategoryId: number | null;
   balance: number;
 }
 
@@ -784,6 +786,7 @@ export function listAccountBalances(dbi: DB = db): AccountBalance[] {
       closed: schema.accounts.closed,
       icon: schema.accounts.icon,
       hiddenFrom: schema.accounts.hiddenFrom,
+      linkedCategoryId: schema.accounts.linkedCategoryId,
       sort: schema.accounts.sort,
     })
     .from(schema.accounts)
@@ -798,6 +801,7 @@ export function listAccountBalances(dbi: DB = db): AccountBalance[] {
       closed: a.closed,
       icon: a.icon,
       hiddenFrom: a.hiddenFrom,
+      linkedCategoryId: a.linkedCategoryId,
       balance: balanceById.get(a.id) ?? 0,
     }));
 }

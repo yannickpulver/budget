@@ -11,9 +11,7 @@ import { formatCurrency, formatCurrencyWhole } from "@/lib/currency";
 import { getPayeeIconMap } from "@/lib/payee-icons";
 import {
   comparisonLabel,
-  comparisonPeriod,
   monthAxisLabel,
-  monthKeyOf,
   parseStatsPeriod,
   periodMode,
   statsPeriodLabel,
@@ -26,8 +24,8 @@ import {
   getNetWorthHistory,
   getSpendingByGroup,
   getTopPayees,
-  netWorthAt,
 } from "@/lib/stats-queries";
+import { netWorthForPeriod } from "@/lib/stats-views";
 import { LargestTransactions } from "./largest-transactions";
 import { SpendingGroups } from "./spending-groups";
 import { buildPeriodNav, EmptyNote, Section, StatsPage, StatTile, type StatDelta } from "./ui";
@@ -36,8 +34,6 @@ export const metadata: Metadata = { title: "Stats · budget" };
 
 const TOP_PAYEE_LIMIT = 10;
 const LARGEST_LIMIT = 8;
-/** How many net-worth points the tile's sparkline shows. */
-const NET_WORTH_SPARK_MONTHS = 12;
 
 function overviewHref(period: StatsPeriod): string {
   return `/stats?period=${period}`;
@@ -110,24 +106,7 @@ export default async function StatsOverviewPage({
   const flowHint = (total: number) =>
     cashflow.partial ? soFar : previous == null ? perMonth(total) : undefined;
 
-  // Net worth is a stock, not a flow: the tile shows the balance as it stood at
-  // the END of the selected period (not today's, which would sit above a delta
-  // measured somewhere else entirely), and compares it against the balance at
-  // the end of the comparison period's last month rather than against a sum.
-  const latestMonth = netWorth.points[netWorth.points.length - 1].month;
-  const nowMonth = monthKeyOf(now);
-  const periodEndMonth =
-    mode === "all" ? latestMonth : mode === "year" ? (period === nowMonth.slice(0, 4) ? nowMonth : `${period}-12`) : period;
-  const currentNetWorth =
-    netWorthAt(netWorth.points, periodEndMonth) ?? netWorth.points[netWorth.points.length - 1].balance;
-  const netWorthSpark = netWorth.points
-    .filter((point) => point.month <= periodEndMonth)
-    .slice(-NET_WORTH_SPARK_MONTHS)
-    .map((point) => point.balance);
-  const comparison = comparisonPeriod(period);
-  const comparisonEndMonth = comparison == null ? null : mode === "year" ? `${comparison}-12` : comparison;
-  const previousNetWorth =
-    comparisonEndMonth == null ? null : netWorthAt(netWorth.points, comparisonEndMonth);
+  const worth = netWorthForPeriod(netWorth, period, now);
 
   return (
     <StatsPage active="overview" period={period} controls={<PeriodNav {...nav} />}>
@@ -167,14 +146,14 @@ export default async function StatsOverviewPage({
           />
           <StatTile
             label="Net worth"
-            value={formatCurrencyWhole(currentNetWorth, currency)}
+            value={formatCurrencyWhole(worth.current, currency)}
             delta={
-              previousNetWorth == null
+              worth.previous == null
                 ? null
-                : makeDelta(currentNetWorth, previousNetWorth, "neutral")
+                : makeDelta(worth.current, worth.previous, "neutral")
             }
             hint={netWorth.liveValuation ? "investments at latest price" : undefined}
-            sparkline={netWorthSpark}
+            sparkline={worth.trailing}
           />
         </div>
 

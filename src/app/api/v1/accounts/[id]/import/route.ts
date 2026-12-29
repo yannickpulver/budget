@@ -16,7 +16,8 @@ function toInput(body: unknown): ImportInput | null {
 /**
  * POST /api/v1/accounts/:id/import — import a budget-format CSV like the import dialog does.
  * Every row gets a status (new, duplicate, revised). Without `dryRun`, all rows except
- * duplicates are committed as one undo step. Returns the preview rows and the committed count.
+ * duplicates are committed as one undo step. Returns the preview rows and the committed count,
+ * plus the `batchId` to pass to `import/confirm` after a dry run.
  */
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }): Promise<Response> {
   const denied = requireApiToken(req);
@@ -35,9 +36,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   if (!preview.ok) return json({ error: "CSV has errors.", errors: preview.errors }, 400);
 
   const kept = preview.rows.filter((row) => row.status !== "duplicate");
-  if (input.dryRun || kept.length === 0) return json({ ok: true, rows: preview.rows, count: 0 });
+  if (input.dryRun || kept.length === 0) return json({ ok: true, rows: preview.rows, batchId: preview.batchId, count: 0 });
 
   const result = await confirmImportAction(accountId, kept, preview.batchId);
   if (!result.ok) return json({ error: result.error }, 400);
-  return json({ ok: true, rows: preview.rows, count: result.count });
+  return json({ ok: true, rows: preview.rows, batchId: preview.batchId, count: result.count });
 }
