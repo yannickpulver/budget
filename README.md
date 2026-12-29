@@ -229,14 +229,49 @@ in the `.env` next to `docker-compose.yml`, e.g.
 `API_TOKEN=$(openssl rand -hex 32)`, and restart the container.
 
 ```
-GET  /api/v1/accounts[?all=1]            GET    /api/v1/categories[?month=YYYY-MM]
-GET  /api/v1/accounts/:id/transactions   POST   /api/v1/categories
-POST /api/v1/accounts/:id/import         PATCH  /api/v1/categories/:id
-GET  /api/v1/transactions?search=        GET    /api/v1/payees
-POST /api/v1/transactions                POST   /api/v1/transfers
-GET  /api/v1/transactions/:id            POST   /api/v1/assignments
-PATCH /api/v1/transactions/:id           POST   /api/v1/undo
-DELETE /api/v1/transactions/:id
+# Budget month
+GET    /api/v1/categories[?month=YYYY-MM]      totals, categories, goals, activity
+POST   /api/v1/assignments                     move money between categories
+PUT    /api/v1/assignments                     set a category's assigned amount
+PUT    /api/v1/categories/:id/goal             monthly or savings goal; DELETE clears it
+POST   /api/v1/categories/:id/fund             fund the goal; DELETE ?month= reopens it
+POST   /api/v1/categories/:id/close            release what's left, clear the goal, hide
+POST   /api/v1/categories/:id/hide             hide from a month on
+
+# Categories
+POST   /api/v1/categories                      PATCH, DELETE /api/v1/categories/:id
+PUT    /api/v1/categories/order
+GET    /api/v1/category-groups                 the whole tree, hidden ones too
+POST   /api/v1/category-groups                 PATCH, DELETE /api/v1/category-groups/:id
+PUT    /api/v1/category-groups/order
+
+# Accounts
+GET    /api/v1/accounts[?all=1]                POST   /api/v1/accounts
+GET, PATCH, DELETE /api/v1/accounts/:id        PUT    /api/v1/accounts/order
+PUT    /api/v1/accounts/:id/balance            book an adjustment up to a balance
+GET    /api/v1/accounts/:id/transactions[?search=&limit=&page=&uncategorized=1]
+POST   /api/v1/accounts/:id/import             CSV; dryRun previews
+POST   /api/v1/accounts/:id/import/confirm     commit edited preview rows
+POST   /api/v1/accounts/:id/statement          preview Swissquote PDFs (multipart `files`)
+POST   /api/v1/accounts/:id/statement/confirm
+
+# Investments of a tracking account
+GET, POST /api/v1/accounts/:id/holdings        PATCH, DELETE /api/v1/accounts/:id/holdings/:holdingId
+PUT    /api/v1/accounts/:id/holdings/cash
+POST   /api/v1/accounts/:id/holdings/refresh   fetch prices
+POST   /api/v1/accounts/:id/holdings/sync      book the account to holdings + cash
+
+# Transactions
+GET    /api/v1/transactions?search=            POST   /api/v1/transactions
+GET, PATCH, DELETE /api/v1/transactions/:id    POST   /api/v1/transfers
+GET    /api/v1/payees                          POST   /api/v1/payee-icons/refresh
+
+# Stats: ?period=YYYY-MM, YYYY or all
+GET    /api/v1/stats/overview                  GET    /api/v1/stats/categories[?categoryId=]
+GET    /api/v1/stats/budget                    GET    /api/v1/stats/trips
+
+GET, POST /api/v1/undo                         what can be undone; undo it
+POST   /api/v1/redo
 ```
 
 All of these take `Authorization: Bearer <API_TOKEN>`; amounts are signed

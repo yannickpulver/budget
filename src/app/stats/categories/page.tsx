@@ -5,15 +5,11 @@ import { GroupedBarChart } from "@/components/charts/grouped-bar-chart";
 import { CHART_COLORS } from "@/components/charts/theme";
 import { PeriodNav } from "@/components/period-nav";
 import { formatCurrency, formatCurrencyWhole } from "@/lib/currency";
-import { getCategoryStats, listCategoryGroupsAdmin, type CategoryStats } from "@/lib/queries";
-import { delta, getCategoryOutflowBetween } from "@/lib/stats-queries";
+import { listCategoryGroupsAdmin, type CategoryStats } from "@/lib/queries";
+import { getCategoryStatsView, type TrendColumn } from "@/lib/stats-views";
 import {
-  comparisonBounds,
   comparisonLabel,
-  currentBounds,
   monthAxisLabel,
-  monthKeyOf,
-  monthKeysBetween,
   parseStatsPeriod,
   periodMode,
   statsPeriodLabel,
@@ -59,56 +55,14 @@ export default async function CategoryStatsPage({
   const selectedValue = selectedId == null ? "all" : String(selectedId);
   const selected = selectedId == null ? null : allCategories.find((c) => c.id === selectedId)!;
 
-  const stats = getCategoryStats(selectedId, period, db, now);
+  const { stats, spent, trend } = getCategoryStatsView(selectedId, period, db, now);
   const nav = buildPeriodNav(period, now, (next) => categoriesHref(selectedValue, next));
 
-  // Month-to-date-fair comparison: `comparisonBounds` cuts the previous period
-  // at the same day-of-month while this one is still running, and
-  // `comparisonLabel` says "so far" for exactly that case.
-  const compare = comparisonBounds(period, now);
-  const previousOutflow =
-    compare == null ? null : getCategoryOutflowBetween(selectedId, compare.start, compare.end, db);
   const compareLabel = comparisonLabel(period, now);
-  // Both sides of the comparison have to cover the same stretch of days, so a
-  // running period's own figure is cut at today too — `stats.totalOutflow`
-  // spans the whole calendar month/year and would beat a "so far" figure for
-  // no reason.
-  const current = currentBounds(period, now);
-  const currentOutflow =
-    current != null && current.partial
-      ? getCategoryOutflowBetween(selectedId, current.start, current.end, db)
-      : stats.totalOutflow;
   const spentDelta: StatDelta | null =
-    previousOutflow == null || compareLabel == null
+    spent == null || compareLabel == null
       ? null
-      : {
-          ...delta(currentOutflow, previousOutflow),
-          currency: stats.currency,
-          label: compareLabel,
-          tone: "down-good",
-        };
-
-  // Same period one year earlier, per month — the ghost behind the trend
-  // columns. Only meaningful for a year view; "all" has no single prior year.
-  const ghostByMonth =
-    periodMode(period) === "year"
-      ? new Map(
-          getCategoryStats(selectedId, String(Number(period) - 1), db, now).buckets.map(
-            (bucket) => [bucket.key.slice(5), bucket.outflow] as const
-          )
-        )
-      : null;
-
-  // The x-axis of a year's trend is the year's months, not the months that
-  // happen to have activity: zero-filling keeps the columns aligned with the
-  // ghost behind them, and a month that only last year had spend still shows
-  // its ghost instead of vanishing from the axis. A running year stops at the
-  // current month rather than drawing empty columns into the future.
-  const nowMonth = monthKeyOf(now);
-  const trendMonths =
-    periodMode(period) === "year"
-      ? monthKeysBetween(`${period}-01`, period === nowMonth.slice(0, 4) ? nowMonth : `${period}-12`)
-      : null;
+      : { change: spent.change, percent: spent.percent, currency: stats.currency, label: compareLabel, tone: "down-good" };
 
   return (
     <StatsPage
@@ -138,7 +92,7 @@ export default async function CategoryStatsPage({
 
       <SummaryTiles stats={stats} spentDelta={spentDelta} />
 
-      <Trend stats={stats} ghostByMonth={ghostByMonth} months={trendMonths} />
+      <Trend stats={stats} columns={trend} />
 
       <Breakdown stats={stats} period={period} cat={selectedValue} />
     </StatsPage>
@@ -185,30 +139,17 @@ function SummaryTiles({ stats, spentDelta }: { stats: CategoryStats; spentDelta:
  * Monthly outflow as columns — only for year/all-time, where the buckets are
  * months and the shape over time is the story the bar list can't tell.
  */
-function Trend({
-  stats,
-  ghostByMonth,
-  months,
-}: {
-  stats: CategoryStats;
-  ghostByMonth: Map<string, number> | null;
-  /** Explicit x-axis (a year's months); null falls back to the months with activity. */
-  months: string[] | null;
-}) {
-  if (periodMode(stats.period) === "month" || stats.bucketKind !== "month") return null;
-  if (stats.buckets.length < 2) return null;
-
-  const outflowByMonth = new Map(stats.buckets.map((bucket) => [bucket.key, bucket.outflow] as const));
-  const axis = months ?? stats.buckets.map((bucket) => bucket.key);
+function Trend({ stats, columns }: { stats: CategoryStats; columns: TrendColumn[] }) {
+  if (columns.length === 0) return null;
 
   return (
     <Section title="Monthly trend" className="mt-6">
       <GroupedBarChart
-        bars={axis.map((month) => ({
-          key: month,
-          label: monthAxisLabel(month),
-          values: [outflowByMonth.get(month) ?? 0],
-          ghost: ghostByMonth == null ? undefined : [ghostByMonth.get(month.slice(5)) ?? 0],
+        bars={columns.map((column) => ({
+          key: column.month,
+          label: monthAxisLabel(column.month),
+          values: [column.outflow],
+          ghost: column.yearBefore == null ? undefined : [column.yearBefore],
         }))}
         series={[{ name: "Spent", color: CHART_COLORS.neutral }]}
         title="Spending per month"

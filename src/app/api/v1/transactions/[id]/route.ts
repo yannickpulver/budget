@@ -1,7 +1,9 @@
 import { requireApiToken, json, parseBody } from "@/lib/api-auth";
+import { isIntOrNull } from "@/lib/api-input";
 import { db } from "@/db";
 import {
   convertTransactionToTransfer,
+  convertTransferToTransaction,
   getAccountDetail,
   getTransactionById,
   moveTransaction,
@@ -13,8 +15,11 @@ import { refresh } from "@/app/accounts/refresh";
 import { withUndoStep } from "@/lib/undo";
 import { isValidIsoDate, isValidNumber } from "@/lib/validation";
 
-/** Field edits plus the two moves: `accountId` (plain rows) and `transferAccountId` (to a transfer). */
-type Patch = Partial<TransactionEditInput> & { accountId?: number; transferAccountId?: number };
+/**
+ * Field edits plus the moves: `accountId` (plain rows) and `transferAccountId` (to a transfer, or
+ * null to turn a transfer back into a plain row with a payee).
+ */
+type Patch = Partial<TransactionEditInput> & { accountId?: number; transferAccountId?: number | null };
 
 function toPatch(body: unknown): Patch | null {
   if (typeof body !== "object" || body === null) return null;
@@ -50,8 +55,8 @@ function toPatch(body: unknown): Patch | null {
     patch.accountId = b.accountId as number;
   }
   if (Object.hasOwn(b, "transferAccountId")) {
-    if (!Number.isInteger(b.transferAccountId)) return null;
-    patch.transferAccountId = b.transferAccountId as number;
+    if (!isIntOrNull(b.transferAccountId)) return null;
+    patch.transferAccountId = b.transferAccountId;
   }
 
   return patch;
@@ -78,6 +83,10 @@ function patchError(row: NonNullable<ReturnType<typeof getTransactionById>>, pat
   if (patch.accountId !== undefined && patch.transferAccountId !== undefined) {
     return "Pass either accountId or transferAccountId, not both.";
   }
+  if (patch.transferAccountId === null) {
+    if (!isTransfer) return "The transaction is not a transfer.";
+    return patch.payee?.trim() ? null : "Payee is required.";
+  }
   if (isTransfer && Object.hasOwn(patch, "payee")) return "Cannot change a transfer's payee.";
   if (patch.transferAccountId !== undefined && Object.hasOwn(patch, "payee")) {
     return "A transfer has no payee; drop the payee change.";
@@ -96,7 +105,8 @@ function patchError(row: NonNullable<ReturnType<typeof getTransactionById>>, pat
 /**
  * PATCH /api/v1/transactions/:id — update any subset of the row's fields; `categoryId: null` clears it.
  * `accountId` moves a plain row to another account; `transferAccountId` turns the row into a transfer
- * (or retargets one). Field edits and the move form one undo step.
+ * (or retargets one), and null turns a transfer back into a plain row, which needs a `payee` and drops
+ * the other leg. Field edits and the move form one undo step.
  */
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }): Promise<Response> {
   const denied = requireApiToken(req);
@@ -127,10 +137,14 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   if (merged.amount === 0) return json({ error: "Enter an outflow or inflow amount." }, 400);
   if (!isValidNumber(merged.amount)) return json({ error: "Amount is not a valid number." }, 400);
 
+  // Back to a plain row: the transfer's category belonged to the transfer, so only a new one counts.
+  if (patch.transferAccountId === null) merged.categoryId = patch.categoryId ?? null;
+
   withUndoStep("Edit transaction", () => {
+    if (patch.transferAccountId === null) convertTransferToTransaction(db, id, merged.payee.trim());
     updateTransaction(db, id, { ...merged, payee: merged.payee.trim(), memo: merged.memo.trim(), amount: Math.round(merged.amount) });
     if (patch.accountId !== undefined) moveTransaction(db, id, patch.accountId);
-    if (patch.transferAccountId !== undefined) convertTransactionToTransfer(db, id, patch.transferAccountId);
+    if (patch.transferAccountId != null) convertTransactionToTransfer(db, id, patch.transferAccountId);
   });
   refresh(row.accountId, row.transferAccountId, patch.accountId, patch.transferAccountId);
   return json({ ok: true });

@@ -7,7 +7,10 @@ import { currentMonth, getBudgetView, getCurrency } from "@/lib/queries";
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-/** GET /api/v1/categories?month=YYYY-MM — flattened categories for one budget month. */
+/**
+ * GET /api/v1/categories?month=YYYY-MM — one budget month: its totals and the visible
+ * categories, flattened, each with its goal, link and the transactions behind its activity.
+ */
 export async function GET(req: Request): Promise<Response> {
   const denied = requireApiToken(req);
   if (denied) return denied;
@@ -18,17 +21,21 @@ export async function GET(req: Request): Promise<Response> {
   const view = getBudgetView(month);
   const categories = view.groups.flatMap((group) =>
     group.categories.map((c) => ({
-      id: c.id,
+      ...c,
       groupId: group.id,
       group: group.name,
-      name: c.name,
-      assigned: c.assigned,
-      activity: c.activity,
-      available: c.available,
     }))
   );
 
-  return json({ month, currency: getCurrency(db), readyToAssign: view.readyToAssign, categories });
+  return json({
+    month,
+    months: view.months,
+    currency: getCurrency(db),
+    readyToAssign: view.readyToAssign,
+    rtaAdjustment: view.rtaAdjustment,
+    totalUnderfunded: view.totalUnderfunded,
+    categories,
+  });
 }
 
 /** POST /api/v1/categories — add a category `{ groupId, name }`; responds with its id. */
